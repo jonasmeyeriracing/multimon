@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <math.h>
+#include <stdio.h>
 
 #include "imgui.h"
 #include "imgui_impl_dx12.h"
@@ -17,6 +18,13 @@ namespace
         ImGui::PushStyleColor(ImGuiCol_Text, kWarningColour);
         ImGui::TextWrapped("WARNING: %s", text);
         ImGui::PopStyleColor();
+    }
+
+    // Black on light colours, white on dark ones.
+    ImU32 ContrastingTextColour(const float colour[3])
+    {
+        const float luminance = 0.2126f * powf(colour[0], 2.2f) + 0.7152f * powf(colour[1], 2.2f) + 0.0722f * powf(colour[2], 2.2f);
+        return luminance > 0.18f ? IM_COL32_BLACK : IM_COL32_WHITE;
     }
 
     void PresentStatistics(IDXGISwapChain3* swapChain)
@@ -133,17 +141,49 @@ void Ui::Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, 
             PresentSection(settings, gpu);
             ViewsSection(settings);
             SceneSection(settings);
-            SyncLineSection(settings, layout);
+            SyncLineSection(settings, layout, timings);
             InfoSection(layout, gpu, timings);
             ImGui::PopItemWidth();
         }
         ImGui::End();
     }
-    ImGui::Render();
+}
+
+void Ui::AddFrameNumber(uint64_t number, const RECT& bar, const float barColour[3], const MonitorLayout& layout)
+{
+    // Zero-padded and monospaced, so the digits stay in place as they change.
+    char text[24];
+    snprintf(text, sizeof(text), "%06llu", number);
+
+    ImFont* font = ImGui::GetFont();
+    ImDrawList* drawList = ImGui::GetBackgroundDrawList();
+    const ImU32 colour = ContrastingTextColour(barColour);
+    const float barHeight = float(bar.bottom - bar.top);
+    const float spacing = 1.3f;
+    for (const RECT& view : layout.viewRects)
+    {
+        // Capping the width leaves room for at least three numbers per view on thick bars.
+        const float viewWidth = float(view.right - view.left);
+        const float widthPerSize = font->CalcTextSizeA(100.0f, FLT_MAX, 0.0f, text).x / 100.0f;
+        const float size = floorf(std::min(barHeight * 1.2f, viewWidth / (3.0f * spacing * widthPerSize)));
+        if (size < 8.0f)
+            continue;
+
+        const float width = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text).x;
+        const ImFontGlyph* digit = font->GetFontBaked(size)->FindGlyph('0');
+        const float y = float(bar.top) + floorf((barHeight - digit->Y0 - digit->Y1) * 0.5f);
+        const int count = std::clamp(int(viewWidth / (width * spacing)), 3, 4);
+        for (int i = 0; i < count; ++i)
+        {
+            const float centre = float(view.left) + viewWidth * (float(i) + 0.5f) / float(count);
+            drawList->AddText(font, size, { centre - width * 0.5f, y }, colour, text);
+        }
+    }
 }
 
 void Ui::Render(ID3D12GraphicsCommandList* cmd)
 {
+    ImGui::Render();
     ID3D12DescriptorHeap* heaps[] = { m_srvHeap.Get() };
     cmd->SetDescriptorHeaps(1, heaps);
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cmd);
@@ -185,19 +225,38 @@ void Ui::SceneSection(Settings& settings)
     ImGui::SliderInt("Sphere count", &settings.sphereCount, 1, 1000, "%d", ImGuiSliderFlags_AlwaysClamp);
 }
 
-void Ui::SyncLineSection(Settings& settings, const MonitorLayout& layout)
+void Ui::SyncLineSection(Settings& settings, const MonitorLayout& layout, const FrameTimings& timings)
 {
     if (!ImGui::CollapsingHeader("Sync line", ImGuiTreeNodeFlags_DefaultOpen))
         return;
     ImGui::Checkbox("Show sync line (L)", &settings.showSyncLine);
     ImGui::Checkbox("Black background", &settings.blackBackground);
     ImGui::SliderInt("Thickness", &settings.lineThickness, 2, 1000, "%d px", ImGuiSliderFlags_AlwaysClamp);
-    ImGui::SliderFloat("Speed", &settings.lineSpeed, 50.0f, 20000.0f, "%.0f px/s", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
     ImGui::ColorEdit3("Colour", settings.lineColour);
-    ImGui::Text("1 px of offset = %.3f ms", 1000.0 / settings.lineSpeed);
+
+    if (ImGui::RadioButton("Constant speed", settings.lineMotion == LineMotion::ConstantSpeed))
+        settings.lineMotion = LineMotion::ConstantSpeed;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Fixed step per frame", settings.lineMotion == LineMotion::FixedStep))
+        settings.lineMotion = LineMotion::FixedStep;
+
     const double refreshHz = layout.CentreMonitor().RefreshHz();
-    if (refreshHz > 0.0)
-        ImGui::Text("1 refresh (%.3f ms) = %.2f px of movement", 1000.0 / refreshHz, settings.lineSpeed / refreshHz);
+    if (settings.lineMotion == LineMotion::ConstantSpeed)
+    {
+        ImGui::SliderFloat("Speed", &settings.lineSpeed, 50.0f, 20000.0f, "%.0f px/s", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+        ImGui::Text("1 px of offset = %.3f ms", 1000.0 / settings.lineSpeed);
+        if (refreshHz > 0.0)
+            ImGui::Text("1 refresh (%.3f ms) = %.2f px of movement", 1000.0 / refreshHz, settings.lineSpeed / refreshHz);
+        return;
+    }
+
+    ImGui::SliderInt("Step", &settings.lineStep, 1, 1000, "%d px/frame", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::TextWrapped("Offset / %d px = number of frames apart. Where the bar turns round, compare the frame numbers instead.", settings.lineStep);
+    if (refreshHz > 0.0 && timings.fps > refreshHz * 1.1)
+    {
+        Warning("FPS is well above the refresh rate, so some rendered frames are never shown and the bar visibly jumps by more than one step.");
+        ImGui::Text("1 refresh = about %.1f rendered frames", timings.fps / refreshHz);
+    }
 }
 
 void Ui::InfoSection(const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings)

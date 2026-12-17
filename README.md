@@ -23,14 +23,27 @@ Debug builds enable the D3D12 debug layer, which needs the Windows "Graphics Too
 
 1. Press L, and turn on "Black background" for contrast. Press F1 to hide the debug window.
 2. Film all three monitors with a fast shutter and a high frame rate. Hold the camera level: its own rolling shutter reads the picture row by row, so a tilt adds a false offset.
-3. Step through the video and measure how far apart the line is on two monitors, in monitor pixels.
-4. Convert to time: `ms = pixels * 1000 / speed`. At the default 2000 px/s, 1 pixel is 0.5 ms. The debug window shows this for the current speed.
+3. Step through the video and compare the monitors, using one of the two movement modes below.
 
-The line moves in whole-frame steps, so a single sharp video frame shows either no offset or a whole step (13.9 px at 2000 px/s and 144 Hz). Average the offset over many video frames to get the real time difference.
+The number inside the line is the frame number. It goes up by one per rendered frame and is the same on all three monitors within a frame, so different numbers in one video frame mean the monitors are showing different frames. If the numbers are too small on film, raise "Thickness" (default 160 px); the text grows with the line, up to about 250 px on a 4K monitor.
+
+### Fixed step per frame
+
+The line moves the same distance every rendered frame (default 200 px), so monitors that show different frames are easy to spot.
+
+- `frames apart = offset in pixels / step`, which is also the difference between the frame numbers.
+- Where the line turns round at the top and bottom, the offset is smaller than that. Trust the frame numbers there.
+- If the FPS is well above the refresh rate, some rendered frames are never shown. The line and the number then jump by more than one step per refresh, and one frame apart is less than one refresh. The debug window warns about this.
+
+### Constant speed (default)
+
+The line moves at a set speed in px/s, so an offset converts to time: `ms = pixels * 1000 / speed`. At the default 2000 px/s, 1 pixel is 0.5 ms. The debug window shows this for the current speed.
+
+The line still moves once per frame, so a single sharp video frame shows either no offset or a whole frame of movement (13.9 px at 2000 px/s and 144 Hz). Average the offset over many video frames to get the real time difference.
 
 ### What the offset means
 
-There is one swapchain, and the line position is computed once per frame, so all three monitors are given the same frame. Each monitor scans that frame out from top to bottom on its own timing. A filmed offset is therefore the difference in scanout phase between the monitors, plus any error from the camera.
+There is one swapchain, and the line position and frame number are computed once per frame, so all three monitors are given the same frame. Each monitor scans that frame out from top to bottom on its own timing. A filmed offset is therefore the difference in scanout phase between the monitors, plus any error from the camera.
 
 ## Reading the debug window
 

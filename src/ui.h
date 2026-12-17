@@ -22,13 +22,17 @@ public:
     void SetLayout(const MonitorLayout& layout);
 
     void Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings);
+
+    // Writes the number several times per view inside the bar; call between Build and Render.
+    void AddFrameNumber(uint64_t number, const RECT& bar, const float barColour[3], const MonitorLayout& layout);
+
     void Render(ID3D12GraphicsCommandList* cmd);
 
 private:
     void PresentSection(Settings& settings, const Gpu& gpu);
     void ViewsSection(Settings& settings);
     void SceneSection(Settings& settings);
-    void SyncLineSection(Settings& settings, const MonitorLayout& layout);
+    void SyncLineSection(Settings& settings, const MonitorLayout& layout, const FrameTimings& timings);
     void InfoSection(const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings);
 
     bool m_initialised = false;

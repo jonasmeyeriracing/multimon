@@ -114,7 +114,7 @@ namespace
         return seconds;
     }
 
-    // Bounces the bar between the top and bottom edges at constant speed.
+    // Bounces the bar between the top and bottom edges, for any distance per frame.
     LONG SyncLineTop(double travelled, int windowHeight, int thickness)
     {
         const double range = std::max(1, windowHeight - thickness);
@@ -122,13 +122,17 @@ namespace
         return LONG(lround(phase < range ? phase : 2.0 * range - phase));
     }
 
-    void DrawSyncLine(const FrameTargets& frame, const MonitorLayout& layout, double travelled)
+    RECT SyncLineBar(const MonitorLayout& layout, double travelled)
     {
         const LONG width = layout.windowRect.right - layout.windowRect.left;
         const LONG height = layout.windowRect.bottom - layout.windowRect.top;
         const LONG thickness = std::min<LONG>(g_settings.lineThickness, height);
         const LONG top = SyncLineTop(travelled, height, thickness);
-        const D3D12_RECT bar = { 0, top, width, top + thickness };
+        return { 0, top, width, top + thickness };
+    }
+
+    void DrawSyncLine(const FrameTargets& frame, const RECT& bar)
+    {
         const float colour[4] = { g_settings.lineColour[0], g_settings.lineColour[1], g_settings.lineColour[2], 1.0f };
         frame.cmd->ClearRenderTargetView(frame.rtv, colour, 1, &bar);
     }
@@ -150,6 +154,7 @@ namespace
         double animationTime = 0.0, lineTravel = 0.0;
         double fpsTime = 0.0, cpuTime = 0.0;
         int fpsFrames = 0;
+        uint64_t frameNumber = 0;
         FrameTimings timings;
 
         while (g_running)
@@ -190,11 +195,15 @@ namespace
             // One time sample per frame, shared by all three views.
             const double delta = Tick(frameClock);
             LARGE_INTEGER cpuClock = frameClock;
-            lineTravel += delta * g_settings.lineSpeed;
+            ++frameNumber;
+            lineTravel += g_settings.lineMotion == LineMotion::FixedStep ? g_settings.lineStep : delta * g_settings.lineSpeed;
             if (!g_settings.pauseAnimation)
                 animationTime += std::min(delta, 0.1) * g_settings.animationSpeed;
 
             ui.Build(g_settings, layout, gpu, timings);
+            const RECT lineBar = SyncLineBar(layout, lineTravel);
+            if (g_settings.showSyncLine)
+                ui.AddFrameNumber(frameNumber, lineBar, g_settings.lineColour, layout);
 
             const FrameTargets frame = gpu.BeginFrame();
             const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -205,7 +214,7 @@ namespace
                 DrawViews(frame, scene, layout);
             }
             if (g_settings.showSyncLine)
-                DrawSyncLine(frame, layout, lineTravel);
+                DrawSyncLine(frame, lineBar);
             ui.Render(frame.cmd);
 
             cpuTime += Tick(cpuClock);

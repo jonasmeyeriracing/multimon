@@ -1,6 +1,12 @@
 // Everything the debug UI can change while running.
 #pragma once
 
+enum class LineMotion
+{
+    ConstantSpeed,
+    FixedStep,
+};
+
 struct Settings
 {
     // Present
@@ -21,8 +27,10 @@ struct Settings
 
     // Sync line
     bool showSyncLine = false;
-    int lineThickness = 80;
+    int lineThickness = 160;
+    LineMotion lineMotion = LineMotion::ConstantSpeed;
     float lineSpeed = 2000.0f;
+    int lineStep = 200;
     float lineColour[3] = { 1.0f, 1.0f, 1.0f };
     bool blackBackground = false;
 
