@@ -5,6 +5,7 @@
 
 constexpr UINT kFrameSlots = 4;
 constexpr UINT kMaxBackBuffers = 4;
+constexpr UINT kPresentRecords = 256;
 constexpr DXGI_FORMAT kBackBufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D32_FLOAT;
 
@@ -26,6 +27,14 @@ struct FrameTargets
     UINT slot = 0;
 };
 
+// Links DXGI's present count to our frame number and the time Present was called.
+struct PresentRecord
+{
+    UINT presentCount = 0;
+    uint64_t frameNumber = 0;
+    LONGLONG qpc = 0;
+};
+
 class Gpu
 {
 public:
@@ -38,11 +47,14 @@ public:
 
     void WaitForFrameLatency();
     FrameTargets BeginFrame();
-    void EndFrame(UINT syncInterval, bool allowTearing);
+    void EndFrame(UINT syncInterval, bool allowTearing, uint64_t frameNumber);
     void WaitForIdle();
 
     // True once a hidden window becomes visible again.
     bool IsVisibleAgain();
+
+    // Returns null if the present is too old or from an earlier swapchain.
+    const PresentRecord* FindPresent(UINT presentCount) const;
 
     ID3D12Device* Device() const { return m_device.Get(); }
     ID3D12CommandQueue* Queue() const { return m_queue.Get(); }
@@ -79,6 +91,7 @@ private:
 
     ComPtr<IDXGISwapChain3> m_swapChain;
     HANDLE m_latencyWaitable = nullptr;
+    PresentRecord m_presents[kPresentRecords] = {};
     ComPtr<ID3D12Resource> m_backBuffers[kMaxBackBuffers];
     ComPtr<ID3D12Resource> m_depth;
     ComPtr<ID3D12DescriptorHeap> m_rtvHeap;

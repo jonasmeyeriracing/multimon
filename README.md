@@ -51,6 +51,24 @@ There is one swapchain, and the line position and frame number are computed once
 
 It is not vsync: it times frames with the CPU clock and is not locked to any monitor. A target near the refresh rate slowly drifts against it. For example, 144 FPS on a 143.963 Hz monitor slips by one whole refresh about every 27 seconds. With vsync working, the FPS cannot go above the refresh rate whatever the target is.
 
+## Displays section
+
+"Track flip modes with ETW" starts a private ETW session named `multimon-present-tracker`. Turn it off to rule out its own influence. It needs no elevation, but your user must be in the "Performance Log Users" group. Run one copy of the program at a time, because a second copy takes over the session. Readings trail by two to four seconds.
+
+| Flip mode | Meaning |
+| --- | --- |
+| Composed: Flip | The desktop compositor (DWM) redraws the whole monitor for our frames. |
+| Independent Flip (inferred) | DWM does not redraw the monitor, and it marks our swapchain as independent flip. A monitor fully hidden behind another window looks the same. |
+| Changing | DWM redrew the monitor for only some of the frames in the last second. |
+| Unknown | DWM does not redraw the monitor, and does not mark our swapchain as independent flip. |
+| No data | Tracking is off or failed, or no frames were seen. |
+
+"DWM/s" is how often DWM redrew the whole monitor.
+
+Latency and the frame number on screen are not available per monitor. They need events from the display kernel (DxgKrnl). On the Windows 11 build this was tested on, 26300, all of those were lost for a program without elevation. PresentMon 2.6.1 also lost events there and gave no display times.
+
+The latency and last displayed frame under "Whole window" come from DXGI. Latency runs from calling `Present()` to the vertical sync where DXGI counts the frame as displayed. It excludes the panel's response, and DXGI does not say which monitor it timed. It shows "No data" when frames do not wait for vertical sync.
+
 ## Reading the debug window
 
 - The Info section warns if the monitors are on different GPUs or run at different refresh rates. Either one makes the sync worse or makes it drift.

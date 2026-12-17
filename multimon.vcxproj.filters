@@ -27,6 +27,9 @@
     <ClCompile Include="src\monitors.cpp">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="src\present_tracker.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="src\scene.cpp">
       <Filter>src</Filter>
     </ClCompile>
@@ -64,6 +67,9 @@
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="src\monitors.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="src\present_tracker.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="src\scene.h">

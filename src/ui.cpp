@@ -27,6 +27,38 @@ namespace
         return luminance > 0.18f ? IM_COL32_BLACK : IM_COL32_WHITE;
     }
 
+    const char* FlipModeName(FlipMode mode)
+    {
+        switch (mode)
+        {
+        case FlipMode::Composed: return "Composed: Flip";
+        case FlipMode::Mixed: return "Changing";
+        case FlipMode::InferredIndependentFlip: return "Independent Flip (inferred)";
+        case FlipMode::Unknown: return "Unknown";
+        default: return "No data";
+        }
+    }
+
+    void TrackerProblem(const TrackerStatus& status)
+    {
+        if (status.error == ERROR_ACCESS_DENIED)
+            Warning("Windows denied access to ETW. Add your user to the \"Performance Log Users\" group in lusrmgr.msc or compmgmt.msc, then sign out and back in.");
+        else if (status.error == ERROR_NO_SYSTEM_RESOURCES)
+            Warning("Windows has no free ETW session. Close another tracing or monitoring tool, then turn this off and on.");
+        else if (status.error != ERROR_SUCCESS)
+        {
+            Warning("The ETW session failed to start.");
+            ImGui::Text("Error %lu", status.error);
+        }
+        else if (!status.running)
+            Warning("The ETW session was stopped from outside, for example by a second copy of this program. Turn this off and on to restart it.");
+        if (status.lostEvents)
+        {
+            Warning("ETW events were lost, so the flip modes may be wrong.");
+            ImGui::Text("Lost: %lu", status.lostEvents);
+        }
+    }
+
     void PresentStatistics(IDXGISwapChain3* swapChain)
     {
         UINT lastPresent = 0;
@@ -115,7 +147,7 @@ void Ui::SetLayout(const MonitorLayout& layout)
     m_placeWindow = true;
 }
 
-void Ui::Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings)
+void Ui::Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings, const PresentTracker& tracker)
 {
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -138,6 +170,7 @@ void Ui::Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, 
             ImGui::PushItemWidth(ImGui::GetFontSize() * 15.0f);
             if (layout.splitSingleMonitor)
                 Warning("Fewer than 3 side-by-side monitors found. Showing 3 views on the primary monitor instead.");
+            DisplaysSection(settings, layout, gpu, tracker);
             PresentSection(settings, gpu);
             ViewsSection(settings);
             SceneSection(settings);
@@ -187,6 +220,61 @@ void Ui::Render(ID3D12GraphicsCommandList* cmd)
     ID3D12DescriptorHeap* heaps[] = { m_srvHeap.Get() };
     cmd->SetDescriptorHeaps(1, heaps);
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cmd);
+}
+
+void Ui::DisplaysSection(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const PresentTracker& tracker)
+{
+    if (!ImGui::CollapsingHeader("Displays", ImGuiTreeNodeFlags_DefaultOpen))
+        return;
+    ImGui::Checkbox("Track flip modes with ETW", &settings.trackDisplays);
+    const TrackerStatus status = tracker.Status();
+    if (settings.trackDisplays)
+        TrackerProblem(status);
+
+    const size_t count = layout.monitors.size();
+    if (ImGui::BeginTable("displays", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit))
+    {
+        ImGui::TableSetupColumn("Monitor");
+        ImGui::TableSetupColumn("Flip mode", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("DWM/s");
+        ImGui::TableSetupColumn("Latency");
+        ImGui::TableHeadersRow();
+        const char* names[] = { "Left", "Centre", "Right" };
+        for (size_t i = 0; i < count; ++i)
+        {
+            const DisplayPresentInfo info = i < status.displays.size() ? status.displays[i] : DisplayPresentInfo{};
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(count == _countof(names) ? names[i] : "Primary");
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(FlipModeName(info.mode));
+            ImGui::TableNextColumn();
+            if (info.mode != FlipMode::NoData)
+                ImGui::Text("%.0f", info.redrawsPerSecond);
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("No data");
+        }
+        ImGui::EndTable();
+    }
+    ImGui::TextWrapped("Composed: DWM redraws the monitor for our frames. Inferred: it does not, although Windows allows independent flip. A monitor hidden behind another window looks the same.");
+    ImGui::TextWrapped("Latency and frame number per monitor need DxgKrnl events, which Windows did not deliver without elevation when tested.");
+
+    m_windowLatency.Sample(gpu);
+    ImGui::SeparatorText("Whole window, from DXGI");
+    ImGui::TextWrapped("Composition mode: No data. Direct3D 12 swapchains do not report it.");
+    if (m_windowLatency.Valid())
+    {
+        ImGui::Text("Latency: %.2f ms average, %.2f min, %.2f max", m_windowLatency.AverageMs(), m_windowLatency.MinMs(), m_windowLatency.MaxMs());
+        ImGui::Text("Last displayed frame: %06llu", m_windowLatency.LastFrame());
+    }
+    else if (m_windowLatency.SkipsVsync())
+    {
+        ImGui::TextWrapped("Latency: No data. DXGI dates frames to a vertical sync before Present(), so they are not waiting for one.");
+    }
+    else
+    {
+        ImGui::TextUnformatted("Latency: No data");
+    }
+    ImGui::TextWrapped("Latency is from calling Present() to the vertical sync where DXGI counts the frame as displayed. It excludes the panel's response, and DXGI does not say which monitor it timed.");
 }
 
 void Ui::PresentSection(Settings& settings, const Gpu& gpu)

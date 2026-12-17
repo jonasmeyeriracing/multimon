@@ -139,6 +139,8 @@ void Gpu::ReleaseSwapChain()
         CloseHandle(m_latencyWaitable);
     m_latencyWaitable = nullptr;
     m_swapChain.Reset();
+    for (PresentRecord& present : m_presents)
+        present = {};
 }
 
 void Gpu::Configure(const SwapChainConfig& config)
@@ -183,7 +185,7 @@ FrameTargets Gpu::BeginFrame()
     return targets;
 }
 
-void Gpu::EndFrame(UINT syncInterval, bool allowTearing)
+void Gpu::EndFrame(UINT syncInterval, bool allowTearing, uint64_t frameNumber)
 {
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Transition.pResource = m_backBuffers[m_swapChain->GetCurrentBackBufferIndex()].Get();
@@ -197,9 +199,15 @@ void Gpu::EndFrame(UINT syncInterval, bool allowTearing)
     m_queue->ExecuteCommandLists(1, lists);
 
     const bool tear = allowTearing && m_tearingSupported && syncInterval == 0;
+    LARGE_INTEGER presentTime;
+    QueryPerformanceCounter(&presentTime);
     const HRESULT hr = m_swapChain->Present(syncInterval, tear ? DXGI_PRESENT_ALLOW_TEARING : 0);
     Check(hr, "Present");
     m_occluded = hr == DXGI_STATUS_OCCLUDED;
+
+    UINT presentCount = 0;
+    if (SUCCEEDED(m_swapChain->GetLastPresentCount(&presentCount)))
+        m_presents[presentCount % kPresentRecords] = { presentCount, frameNumber, presentTime.QuadPart };
 
     Check(m_queue->Signal(m_fence.Get(), ++m_fenceValue), "Signal fence");
     m_slotFence[m_slot] = m_fenceValue;
@@ -211,6 +219,12 @@ bool Gpu::IsVisibleAgain()
     Check(hr, "Present (test)");
     m_occluded = hr == DXGI_STATUS_OCCLUDED;
     return !m_occluded;
+}
+
+const PresentRecord* Gpu::FindPresent(UINT presentCount) const
+{
+    const PresentRecord& present = m_presents[presentCount % kPresentRecords];
+    return present.qpc && present.presentCount == presentCount ? &present : nullptr;
 }
 
 void Gpu::WaitForFence(UINT64 value)

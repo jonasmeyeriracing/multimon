@@ -9,6 +9,9 @@ enum class LineMotion
 
 struct Settings
 {
+    // Displays
+    bool trackDisplays = true;
+
     // Present
     int syncInterval = 1;
     bool allowTearing = false;

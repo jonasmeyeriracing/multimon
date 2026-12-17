@@ -2,6 +2,7 @@
 #include "frame_limiter.h"
 #include "gpu.h"
 #include "monitors.h"
+#include "present_tracker.h"
 #include "scene.h"
 #include "settings.h"
 #include "ui.h"
@@ -148,7 +149,7 @@ namespace
             scene.DrawView(frame.cmd, layout.viewRects[i], float(i - 1) * g_settings.sideYawDegrees, g_settings.horizontalFovDegrees);
     }
 
-    void MainLoop(HWND hwnd, MonitorLayout& layout, Gpu& gpu, Scene& scene, Ui& ui)
+    void MainLoop(HWND hwnd, MonitorLayout& layout, Gpu& gpu, Scene& scene, Ui& ui, PresentTracker& tracker)
     {
         LARGE_INTEGER frameClock = {};
         Tick(frameClock);
@@ -189,8 +190,10 @@ namespace
                     const RECT& rect = layout.windowRect;
                     SetWindowPos(hwnd, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
                     ui.SetLayout(layout);
+                    tracker.SetLayout(layout);
                 }
             }
+            tracker.SetEnabled(g_settings.trackDisplays);
             gpu.Configure(MakeSwapChainConfig(layout));
             gpu.WaitForFrameLatency();
             if (g_settings.limitFps)
@@ -204,7 +207,7 @@ namespace
             if (!g_settings.pauseAnimation)
                 animationTime += std::min(delta, 0.1) * g_settings.animationSpeed;
 
-            ui.Build(g_settings, layout, gpu, timings);
+            ui.Build(g_settings, layout, gpu, timings, tracker);
             const RECT lineBar = SyncLineBar(layout, lineTravel);
             if (g_settings.showSyncLine)
                 ui.AddFrameNumber(frameNumber, lineBar, g_settings.lineColour, layout);
@@ -222,7 +225,7 @@ namespace
             ui.Render(frame.cmd);
 
             cpuTime += Tick(cpuClock);
-            gpu.EndFrame(UINT(g_settings.syncInterval), g_settings.allowTearing);
+            gpu.EndFrame(UINT(g_settings.syncInterval), g_settings.allowTearing, frameNumber);
 
             fpsTime += delta;
             ++fpsFrames;
@@ -263,6 +266,7 @@ namespace
             Gpu gpu;
             Scene scene;
             Ui ui;
+            PresentTracker tracker;
             try
             {
                 MonitorLayout layout = ChooseLayout(EnumerateMonitors());
@@ -271,8 +275,9 @@ namespace
                 scene.Init(gpu.Device());
                 ui.Init(hwnd, gpu);
                 ui.SetLayout(layout);
+                tracker.SetLayout(layout);
                 ShowWindow(hwnd, SW_SHOW);
-                MainLoop(hwnd, layout, gpu, scene, ui);
+                MainLoop(hwnd, layout, gpu, scene, ui, tracker);
             }
             catch (const HrError& e)
             {
