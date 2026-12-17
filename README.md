@@ -25,9 +25,24 @@ Debug builds enable the D3D12 debug layer, which needs the Windows "Graphics Too
 Choose the mode in the Present section, or press M. A switch recreates the window, so expect a short flash. The settings and the frame number carry on.
 
 - **One swapchain** (default): one swapchain spans the whole window. Measured so far, only one monitor gets independent flip this way. DWM composes the other two, which show each frame about two refreshes later.
-- **Three swapchains**: each view has its own swapchain, and DirectComposition places them side by side in the one window. All three are drawn from the same frame number, time and line position, and are presented straight after each other. The aim is independent flip on every monitor. This is untested.
+- **Three swapchains**: each view has its own swapchain, and DirectComposition places them side by side in the one window. All three are drawn from the same frame number, time and line position, and are presented straight after each other. In every run so far, every monitor that was not fully covered got independent flip.
 
 The three swapchains are separate, so nothing in Windows makes them flip in the same refresh. If a vertical sync falls between two of the presents, or the GPU finishes too late for one monitor, the monitors can show different frames. "Present timing" below tries to avoid that.
+
+Measured on three 3840x2160 monitors at 143.96 Hz and one NVIDIA GPU, sync interval 1, presenting right away, three runs of 10 s each:
+
+| Swapchains | Window | FPS | Latency left / centre / right | Left vs centre | Within half a refresh |
+| --- | --- | --- | --- | --- | --- |
+| One | No focus | 144 | 6.5 / 20.4 / 20.3 ms | -13.9 ms | 0% |
+| Three | No focus | 144 | 6.5 / 6.5 / 6.5 ms | 0.02 ms | 99.9-100% |
+| One | Focus | 1550-1572 | 0.5 / 14.5 / 14.5 ms | -14.0 to -14.2 ms | 0% |
+| Three | Focus | 681-688 | 0.4 / 1.2 / 1.3 ms | -0.8 ms | 83-85% |
+
+With one swapchain and focus, only 144 of the frames per second reached the centre and right monitors; the others are not counted in the last column. With three, every frame reached all three monitors.
+
+With focus, the driver on this PC ignored sync interval 1, so frames tore and FPS was not held to the refresh rate. With three swapchains, the centre and right monitors then flipped about 4 ms late roughly once per refresh. Sync interval 0 with tearing did not have this problem: about 1510 FPS, and all frames within half a refresh.
+
+At sync interval 2, the swapchains can start one or two refreshes apart and then stay that way. This happened in 10 of 30 runs, with every present timing.
 
 With fewer than three monitors, three swapchains share the one monitor, and its row in the Displays table follows the centre one.
 
@@ -41,11 +56,20 @@ With fewer than three monitors, three swapchains share the one monitor, and its 
 
 The wait for vertical sync is never longer than about 4 ms, and the debug window shows how many frames per second it held. The next vertical sync is predicted from the last one and the monitor's exact refresh rate, so this assumes a fixed refresh rate and does not work with G-SYNC/VRR. If a monitor gives no recent times, for example because it sleeps, nothing is held and the debug window says so.
 
-The expected gain is fewer frames split across two refreshes, at the cost of some latency and possibly FPS. This is untested. Latency in the Displays table starts at `Present()`, so it does not include these waits.
+Measured with three swapchains on the PC described above, three runs of 10 s each, the share of frames within half a refresh:
+
+| Case | Right away | After the GPU | Clear of vsync, 1 ms | Clear of vsync, 2 ms |
+| --- | --- | --- | --- | --- |
+| Interval 1, no focus | 99.9-100% | 100% | 100% | Not measured |
+| 100 FPS limit, no focus | 97.4-98.3% | 94.9-95.3% | 99.6-99.7% | 99.9-100% |
+| 60 FPS limit, no focus | 95.9-96.8% | 93.9-94.2% | 99.3-99.5% | 100% |
+| Interval 1, focus | 83-85% at 685 FPS | 95-98% at 600 FPS | 96-97% at 525 FPS | 94-96% at 430 FPS |
+
+So the waits help most with an FPS limit below the refresh rate, and a guard of 2 ms worked best there. Without a limit and with vsync working, presenting right away is already enough. Latency in the Displays table starts at `Present()`, so it does not include these waits.
 
 ### Mark as fullscreen for the taskbar
 
-This calls `ITaskbarList2::MarkFullscreenWindow`, which asks the shell to keep the taskbar behind the window. It is off by default and works in both modes. Whether it changes the flip modes is untested.
+This calls `ITaskbarList2::MarkFullscreenWindow`, which asks the shell to keep the taskbar behind the window. It is off by default and works in both modes. On the PC described above it made no difference to flip modes, latency or sync in either mode.
 
 ## Measuring sync with the line
 
