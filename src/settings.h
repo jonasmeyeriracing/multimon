@@ -14,6 +14,8 @@ struct Settings
     bool allowTearing = false;
     int bufferCount = 3;
     int maxFrameLatency = 1;
+    bool limitFps = false;
+    float targetFps = 144.0f;
 
     // Views
     float horizontalFovDegrees = 50.0f;

@@ -201,6 +201,12 @@ void Ui::PresentSection(Settings& settings, const Gpu& gpu)
         ImGui::TextDisabled("Tearing is not supported on this system");
     ImGui::SliderInt("Buffer count", &settings.bufferCount, 2, 4, "%d", ImGuiSliderFlags_AlwaysClamp);
     ImGui::SliderInt("Max frame latency", &settings.maxFrameLatency, 1, 3, "%d", ImGuiSliderFlags_AlwaysClamp);
+
+    ImGui::Checkbox("Limit FPS", &settings.limitFps);
+    ImGui::BeginDisabled(!settings.limitFps);
+    ImGui::SliderFloat("Target FPS", &settings.targetFps, 10.0f, 1000.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+    ImGui::EndDisabled();
+    ImGui::TextWrapped("Ctrl+click to type a value. The limiter is not vsync and is not locked to any monitor, so a target near the refresh rate slowly drifts against it.");
 }
 
 void Ui::ViewsSection(Settings& settings)

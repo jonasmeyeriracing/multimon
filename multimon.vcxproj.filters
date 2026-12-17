@@ -15,6 +15,9 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="src\frame_limiter.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="src\gpu.cpp">
       <Filter>src</Filter>
     </ClCompile>
@@ -52,6 +55,9 @@
       <Filter>third_party\imgui</Filter>
     </ClCompile>
     <ClInclude Include="src\common.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="src\frame_limiter.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="src\gpu.h">

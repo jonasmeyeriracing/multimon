@@ -1,4 +1,5 @@
 // Presents one swapchain across three monitors, like iRacing's triple-screen mode.
+#include "frame_limiter.h"
 #include "gpu.h"
 #include "monitors.h"
 #include "scene.h"
@@ -156,6 +157,7 @@ namespace
         int fpsFrames = 0;
         uint64_t frameNumber = 0;
         FrameTimings timings;
+        FrameLimiter limiter;
 
         while (g_running)
         {
@@ -191,6 +193,8 @@ namespace
             }
             gpu.Configure(MakeSwapChainConfig(layout));
             gpu.WaitForFrameLatency();
+            if (g_settings.limitFps)
+                limiter.Wait(g_settings.targetFps);
 
             // One time sample per frame, shared by all three views.
             const double delta = Tick(frameClock);

@@ -45,7 +45,13 @@ The line still moves once per frame, so a single sharp video frame shows either 
 
 There is one swapchain, and the line position and frame number are computed once per frame, so all three monitors are given the same frame. Each monitor scans that frame out from top to bottom on its own timing. A filmed offset is therefore the difference in scanout phase between the monitors, plus any error from the camera.
 
+## FPS limiter
+
+"Limit FPS" in the Present section holds the frame rate at a target from 10 to 1000 FPS. It is off by default and works with every sync interval. Ctrl+click the slider to type a value such as 143.963.
+
+It is not vsync: it times frames with the CPU clock and is not locked to any monitor. A target near the refresh rate slowly drifts against it. For example, 144 FPS on a 143.963 Hz monitor slips by one whole refresh about every 27 seconds. With vsync working, the FPS cannot go above the refresh rate whatever the target is.
+
 ## Reading the debug window
 
 - The Info section warns if the monitors are on different GPUs or run at different refresh rates. Either one makes the sync worse or makes it drift.
-- If the FPS is far above the refresh rate at sync interval 1, the driver or Windows is not honouring vsync for this window. Check the G-SYNC/VRR and vertical sync driver settings.
+- If the FPS is far above the refresh rate at sync interval 1, the driver or Windows is not honouring vsync for this window. Check the G-SYNC/VRR and vertical sync driver settings, or turn on the FPS limiter.

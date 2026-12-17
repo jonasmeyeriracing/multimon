@@ -73,6 +73,7 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="src\frame_limiter.cpp" />
     <ClCompile Include="src\gpu.cpp" />
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\monitors.cpp" />
@@ -104,6 +105,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\common.h" />
+    <ClInclude Include="src\frame_limiter.h" />
     <ClInclude Include="src\gpu.h" />
     <ClInclude Include="src\monitors.h" />
     <ClInclude Include="src\scene.h" />
