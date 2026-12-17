@@ -53,6 +53,8 @@ public:
     // True once a hidden window becomes visible again.
     bool IsVisibleAgain();
 
+    const PresentRecord& LastPresent() const { return m_lastPresent; }
+
     // Returns null if the present is too old or from an earlier swapchain.
     const PresentRecord* FindPresent(UINT presentCount) const;
 
@@ -92,6 +94,7 @@ private:
     ComPtr<IDXGISwapChain3> m_swapChain;
     HANDLE m_latencyWaitable = nullptr;
     PresentRecord m_presents[kPresentRecords] = {};
+    PresentRecord m_lastPresent;
     ComPtr<ID3D12Resource> m_backBuffers[kMaxBackBuffers];
     ComPtr<ID3D12Resource> m_depth;
     ComPtr<ID3D12DescriptorHeap> m_rtvHeap;

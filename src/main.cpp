@@ -226,6 +226,8 @@ namespace
 
             cpuTime += Tick(cpuClock);
             gpu.EndFrame(UINT(g_settings.syncInterval), g_settings.allowTearing, frameNumber);
+            tracker.AddPresent(gpu.LastPresent());
+            tracker.UpdateHidden(hwnd);
 
             fpsTime += delta;
             ++fpsFrames;

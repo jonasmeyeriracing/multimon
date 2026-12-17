@@ -31,10 +31,12 @@ namespace
     {
         switch (mode)
         {
-        case FlipMode::Composed: return "Composed: Flip";
-        case FlipMode::Mixed: return "Changing";
-        case FlipMode::InferredIndependentFlip: return "Independent Flip (inferred)";
-        case FlipMode::Unknown: return "Unknown";
+        case FlipMode::Hidden: return "No data (hidden)";
+        case FlipMode::Changing: return "Changing";
+        case FlipMode::ComposedFlip: return "Composed: Flip";
+        case FlipMode::IndependentFlip: return "Independent Flip";
+        case FlipMode::HardwareIndependentFlip: return "Hardware: Independent Flip";
+        case FlipMode::HardwareComposedIndependentFlip: return "Hardware Composed: Independent Flip";
         default: return "No data";
         }
     }
@@ -52,10 +54,11 @@ namespace
         }
         else if (!status.running)
             Warning("The ETW session was stopped from outside, for example by a second copy of this program. Turn this off and on to restart it.");
-        if (status.lostEvents)
+        if (status.lostEvents || status.noDisplayEvents)
         {
-            Warning("ETW events were lost, so the flip modes may be wrong.");
+            Warning(status.noDisplayEvents ? "Windows delivers no display events, so there is no data." : "ETW events were lost, so these readings may be wrong.");
             ImGui::Text("Lost: %lu", status.lostEvents);
+            ImGui::TextWrapped("A likely cause is an abandoned ETW session that is full and also subscribed to DxgKrnl. \"logman query -ets\" lists the sessions; the README explains how to find it.");
         }
     }
 
@@ -226,18 +229,29 @@ void Ui::DisplaysSection(Settings& settings, const MonitorLayout& layout, const 
 {
     if (!ImGui::CollapsingHeader("Displays", ImGuiTreeNodeFlags_DefaultOpen))
         return;
-    ImGui::Checkbox("Track flip modes with ETW", &settings.trackDisplays);
+    ImGui::Checkbox("Track with ETW", &settings.trackDisplays);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(about these values)");
+    ImGui::SetItemTooltip("%s",
+        "Averages over one second, shown up to two seconds late.\n"
+        "Latency: from calling Present() to the vertical sync that starts this frame's scanout, with the range below it.\n"
+        "With tearing there is no vertical sync to wait for, so it ends when the display switches to the new frame.\n"
+        "vs centre: how much later (+) or earlier (-) the same frame reaches this monitor than the centre one.\n"
+        "Frame: the frame number on each monitor at one moment.\n"
+        "None of these include the panel's own response time.");
+
     const TrackerStatus status = tracker.Status();
     if (settings.trackDisplays)
         TrackerProblem(status);
 
     const size_t count = layout.monitors.size();
-    if (ImGui::BeginTable("displays", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit))
+    if (ImGui::BeginTable("displays", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit))
     {
         ImGui::TableSetupColumn("Monitor");
         ImGui::TableSetupColumn("Flip mode", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("DWM/s");
-        ImGui::TableSetupColumn("Latency");
+        ImGui::TableSetupColumn("Latency (ms)");
+        ImGui::TableSetupColumn("vs centre");
+        ImGui::TableSetupColumn("Frame");
         ImGui::TableHeadersRow();
         const char* names[] = { "Left", "Centre", "Right" };
         for (size_t i = 0; i < count; ++i)
@@ -246,35 +260,25 @@ void Ui::DisplaysSection(Settings& settings, const MonitorLayout& layout, const 
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(count == _countof(names) ? names[i] : "Primary");
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(FlipModeName(info.mode));
+            ImGui::TextWrapped("%s%s", FlipModeName(info.mode), info.tearing ? ", tearing" : "");
             ImGui::TableNextColumn();
-            if (info.mode != FlipMode::NoData)
-                ImGui::Text("%.0f", info.redrawsPerSecond);
+            if (info.samples)
+                ImGui::Text("%.2f\n%.2f - %.2f", info.averageMs, info.minMs, info.maxMs);
             ImGui::TableNextColumn();
-            ImGui::TextDisabled("No data");
+            if (info.sharedFrames)
+                ImGui::Text("%+.2f", info.offsetMs);
+            ImGui::TableNextColumn();
+            if (info.samples)
+                ImGui::Text("%06llu", info.frameNumber);
         }
         ImGui::EndTable();
     }
-    ImGui::TextWrapped("Composed: DWM redraws the monitor for our frames. Inferred: it does not, although Windows allows independent flip. A monitor hidden behind another window looks the same.");
-    ImGui::TextWrapped("Latency and frame number per monitor need DxgKrnl events, which Windows did not deliver without elevation when tested.");
 
     m_windowLatency.Sample(gpu);
-    ImGui::SeparatorText("Whole window, from DXGI");
-    ImGui::TextWrapped("Composition mode: No data. Direct3D 12 swapchains do not report it.");
     if (m_windowLatency.Valid())
-    {
-        ImGui::Text("Latency: %.2f ms average, %.2f min, %.2f max", m_windowLatency.AverageMs(), m_windowLatency.MinMs(), m_windowLatency.MaxMs());
-        ImGui::Text("Last displayed frame: %06llu", m_windowLatency.LastFrame());
-    }
-    else if (m_windowLatency.SkipsVsync())
-    {
-        ImGui::TextWrapped("Latency: No data. DXGI dates frames to a vertical sync before Present(), so they are not waiting for one.");
-    }
+        ImGui::TextWrapped("DXGI, whole window: %.2f ms (%.2f - %.2f), frame %06llu", m_windowLatency.AverageMs(), m_windowLatency.MinMs(), m_windowLatency.MaxMs(), m_windowLatency.LastFrame());
     else
-    {
-        ImGui::TextUnformatted("Latency: No data");
-    }
-    ImGui::TextWrapped("Latency is from calling Present() to the vertical sync where DXGI counts the frame as displayed. It excludes the panel's response, and DXGI does not say which monitor it timed.");
+        ImGui::TextWrapped("DXGI, whole window: no data%s", m_windowLatency.SkipsVsync() ? ", frames do not wait for vertical sync" : "");
 }
 
 void Ui::PresentSection(Settings& settings, const Gpu& gpu)

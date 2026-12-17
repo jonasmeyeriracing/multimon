@@ -14,6 +14,8 @@ struct MonitorInfo
     bool hasAdapter = false;
     LUID adapterLuid = {};
     std::string adapterName;
+    bool hasVidPn = false;
+    UINT sourceId = 0, targetId = 0;
 
     double RefreshHz() const { return refresh.Denominator ? double(refresh.Numerator) / refresh.Denominator : 0.0; }
 };

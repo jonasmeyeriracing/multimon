@@ -67,6 +67,15 @@ namespace
                         monitor.refresh = vsync;
                 }
 
+                // ETW names adapters only by kernel address, so this pair has to be unique across GPUs.
+                monitor.sourceId = path.sourceInfo.id;
+                monitor.targetId = path.targetInfo.id;
+                monitor.hasVidPn = std::none_of(paths.begin(), paths.end(), [&](const DISPLAYCONFIG_PATH_INFO& other)
+                {
+                    return other.sourceInfo.id == path.sourceInfo.id && other.targetInfo.id == path.targetInfo.id
+                        && !SameLuid(other.sourceInfo.adapterId, path.sourceInfo.adapterId);
+                });
+
                 DISPLAYCONFIG_TARGET_DEVICE_NAME target = {};
                 target.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
                 target.header.size = sizeof(target);

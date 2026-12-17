@@ -207,7 +207,10 @@ void Gpu::EndFrame(UINT syncInterval, bool allowTearing, uint64_t frameNumber)
 
     UINT presentCount = 0;
     if (SUCCEEDED(m_swapChain->GetLastPresentCount(&presentCount)))
-        m_presents[presentCount % kPresentRecords] = { presentCount, frameNumber, presentTime.QuadPart };
+    {
+        m_lastPresent = { presentCount, frameNumber, presentTime.QuadPart };
+        m_presents[presentCount % kPresentRecords] = m_lastPresent;
+    }
 
     Check(m_queue->Signal(m_fence.Get(), ++m_fenceValue), "Signal fence");
     m_slotFence[m_slot] = m_fenceValue;
