@@ -42,9 +42,13 @@ With one swapchain and focus, only 144 of the frames per second reached the cent
 
 With focus, the driver on this PC ignored sync interval 1, so frames tore and FPS was not held to the refresh rate. With three swapchains, the centre and right monitors then flipped about 4 ms late roughly once per refresh. Sync interval 0 with tearing did not have this problem: about 1510 FPS, and all frames within half a refresh.
 
+Later the same day, the same three-swapchain case with focus behaved differently. In two runs of 8 s each it ran at 144 FPS with 0.5-0.7 ms latency, and all frames were within half a refresh. Windows still logged a flip interval of 0, and the flips were still marked as tearing. What changed in between is not known. With focus and a limit of 60 or 100 FPS, all frames were within half a refresh in both sessions.
+
 At sync interval 2, the swapchains can start one or two refreshes apart and then stay that way. This happened in 10 of 30 runs, with every present timing.
 
 With fewer than three monitors, three swapchains share the one monitor, and its row in the Displays table follows the centre one.
+
+The app uses DXGI swapchains only. A version with the Composition Swapchain API (`IPresentationManager`) was tried with D3D12, but `Present()` returned `E_NOTIMPL` on this PC (Windows 11 build 26300). The debug window may still show that API as supported: that only repeats what Windows reports for the device, and does not mean it can present with D3D12.
 
 ### Present timing
 
@@ -56,7 +60,7 @@ With fewer than three monitors, three swapchains share the one monitor, and its 
 
 The wait for vertical sync is never longer than about 4 ms, and the debug window shows how many frames per second it held. The next vertical sync is predicted from the last one and the monitor's exact refresh rate, so this assumes a fixed refresh rate and does not work with G-SYNC/VRR. If a monitor gives no recent times, for example because it sleeps, nothing is held and the debug window says so.
 
-Measured with three swapchains on the PC described above, three runs of 10 s each, the share of frames within half a refresh:
+Measured with three swapchains on the PC described above, three runs of 10 s each, the share of frames within half a refresh. The vertical syncs of the three monitors were within about 0.03 ms of each other at the time:
 
 | Case | Right away | After the GPU | Clear of vsync, 1 ms | Clear of vsync, 2 ms |
 | --- | --- | --- | --- | --- |
@@ -65,7 +69,14 @@ Measured with three swapchains on the PC described above, three runs of 10 s eac
 | 60 FPS limit, no focus | 95.9-96.8% | 93.9-94.2% | 99.3-99.5% | 100% |
 | Interval 1, focus | 83-85% at 685 FPS | 95-98% at 600 FPS | 96-97% at 525 FPS | 94-96% at 430 FPS |
 
-So the waits help most with an FPS limit below the refresh rate, and a guard of 2 ms worked best there. Without a limit and with vsync working, presenting right away is already enough. Latency in the Displays table starts at `Present()`, so it does not include these waits.
+Later the same day, the vertical syncs were 2.8-3.1 ms apart; the cause is not known. The same measure was then much lower with an FPS limit and no focus, in two runs of 8 s each:
+
+| Case | Right away | Clear of vsync, 2 ms |
+| --- | --- | --- |
+| 100 FPS limit, no focus | 57-58% | 63-88% |
+| 60 FPS limit, no focus | 55-57% | 63-90% |
+
+So the waits help most with an FPS limit below the refresh rate, but a guard of 2 ms was only enough while the vertical syncs were aligned. While they were, presenting right away was enough without a limit and with vsync working. Latency in the Displays table starts at `Present()`, so it does not include these waits.
 
 ### Mark as fullscreen for the taskbar
 
