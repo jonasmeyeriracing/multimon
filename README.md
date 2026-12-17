@@ -1,12 +1,12 @@
 # multimon
 
-A small DirectX 12 test program that presents to three monitors the way iRacing does: one borderless window spanning all three, with one swapchain. Use it to study presentation settings and to film how far out of sync the monitors are.
+A small DirectX 12 test program that presents to three monitors the way iRacing does: one borderless window spanning all three. By default it has one swapchain, like iRacing; it can also use a separate swapchain per monitor in the same window. Use it to study presentation settings and to film how far out of sync the monitors are.
 
 It draws an animated scene with a separate view per monitor. It picks the primary monitor and its left and right neighbours; with fewer than three monitors in a row it splits the primary monitor into three views instead.
 
 ## Build and run
 
-1. Open `multimon.sln` in Visual Studio 2022 (Desktop C++ workload with a Windows 10 or 11 SDK).
+1. Open `multimon.sln` in Visual Studio 2022 (Desktop C++ workload with the Windows 11 SDK, 10.0.22000 or later, which is the first with `presentation.h`).
 2. Build `Debug|x64` or `Release|x64` and run. The exe is written to `x64\<configuration>\multimon.exe` and needs no other files.
 
 Debug builds enable the D3D12 debug layer, which needs the Windows "Graphics Tools" optional feature to report anything.
@@ -17,7 +17,35 @@ Debug builds enable the D3D12 debug layer, which needs the Windows "Graphics Too
 | --- | --- |
 | F1 | Show or hide the debug window |
 | L | Show or hide the sync line |
+| M | Switch between one and three swapchains |
 | Esc | Exit |
+
+## One or three swapchains
+
+Choose the mode in the Present section, or press M. A switch recreates the window, so expect a short flash. The settings and the frame number carry on.
+
+- **One swapchain** (default): one swapchain spans the whole window. Measured so far, only one monitor gets independent flip this way. DWM composes the other two, which show each frame about two refreshes later.
+- **Three swapchains**: each view has its own swapchain, and DirectComposition places them side by side in the one window. All three are drawn from the same frame number, time and line position, and are presented straight after each other. The aim is independent flip on every monitor. This is untested.
+
+The three swapchains are separate, so nothing in Windows makes them flip in the same refresh. If a vertical sync falls between two of the presents, or the GPU finishes too late for one monitor, the monitors can show different frames. "Present timing" below tries to avoid that.
+
+With fewer than three monitors, three swapchains share the one monitor, and its row in the Displays table follows the centre one.
+
+### Present timing
+
+| Setting | Meaning |
+| --- | --- |
+| Right away (default) | Presents as soon as the frame is submitted, while the GPU may still be drawing it. |
+| After the GPU finishes | The CPU waits for the GPU to finish the frame first, so its drawing time cannot delay the flip. |
+| After the GPU, clear of vsync | The same. If a vertical sync of any monitor is then closer than "Vsync guard", it also waits until just after that one and any others close behind it. |
+
+The wait for vertical sync is never longer than about 4 ms, and the debug window shows how many frames per second it held. The next vertical sync is predicted from the last one and the monitor's exact refresh rate, so this assumes a fixed refresh rate and does not work with G-SYNC/VRR. If a monitor gives no recent times, for example because it sleeps, nothing is held and the debug window says so.
+
+The expected gain is fewer frames split across two refreshes, at the cost of some latency and possibly FPS. This is untested. Latency in the Displays table starts at `Present()`, so it does not include these waits.
+
+### Mark as fullscreen for the taskbar
+
+This calls `ITaskbarList2::MarkFullscreenWindow`, which asks the shell to keep the taskbar behind the window. It is off by default and works in both modes. Whether it changes the flip modes is untested.
 
 ## Measuring sync with the line
 
@@ -43,7 +71,10 @@ The line still moves once per frame, so a single sharp video frame shows either 
 
 ### What the offset means
 
-There is one swapchain, and the line position and frame number are computed once per frame, so all three monitors are given the same frame. Each monitor scans that frame out from top to bottom on its own timing. A filmed offset is therefore the difference in scanout phase between the monitors, plus any error from the camera.
+The line position and frame number are computed once per frame and are the same for all three monitors, in both swapchain modes. Read the frame numbers first:
+
+- Same number: each monitor scans the same frame out from top to bottom on its own timing, so the offset is the difference in scanout phase between the monitors, plus any error from the camera.
+- Different numbers: the monitors are showing different frames. With one swapchain, this happens when DWM composes some monitors and not others. With three, it can also happen when the presents land in different refreshes.
 
 ## FPS limiter
 
@@ -59,11 +90,13 @@ Each value is measured per monitor over one second and shown up to two seconds l
 
 | Column | Meaning |
 | --- | --- |
-| Latency | From calling `Present()` to the vertical sync interrupt that puts the frame on that monitor: average, then minimum and maximum. The first visible line is scanned out about 0.1 ms after the interrupt. |
+| Latency | From calling `Present()` to the vertical sync interrupt that puts the frame on that monitor: average, then minimum and maximum. With three swapchains, it starts at the first of the frame's three `Present()` calls for every monitor, so that they can be compared. The first visible line is scanned out about 0.1 ms after the interrupt. |
 | vs centre | How much later (+) or earlier (-) the same frame reaches this monitor than the centre one. This is what you see on film. |
 | Frame | The frame number on each monitor at one moment, the same number as in the sync line. |
 
 None of these include the panel's own response time.
+
+"All three within half a refresh" is the share of frames that reached all three monitors less than half a refresh apart, out of the frames that were shown on all three in the last second. The worst spread is the longest time between the first and last monitor for one frame. It needs three monitors with none of them covered.
 
 A flip marked "tearing" does not wait for a vertical sync. The new frame starts wherever the monitor is scanning at that moment, so its latency ends when Windows hands the flip to the display hardware.
 
@@ -77,9 +110,11 @@ A flip marked "tearing" does not wait for a vertical sync. The new frame starts 
 | No data (hidden) | Other windows cover that whole monitor. |
 | No data | Tracking is off or failed, or no frames were seen. |
 
-All of these come from flip and vertical sync events of the display kernel (DxgKrnl). On a composed monitor the frame is followed through DWM: the frame DWM took from our swapchain, the monitors it then redrew, and the flip it submitted for each. The event layouts were checked on Windows 11 build 26300; other builds may show "No data".
+All of these come from flip and vertical sync events of the display kernel (DxgKrnl). On a composed monitor the frame is followed through DWM: the frame DWM took from that monitor's swapchain, the monitors it then redrew, and the flip it submitted for each. The event layouts were checked on Windows 11 build 26300; other builds may show "No data".
 
-The "DXGI, whole window" line is DXGI's own figure for comparison. DXGI does not say which monitor it timed, and it has no figure when frames do not wait for vertical sync.
+With three swapchains, each monitor is followed through its own one. A swapchain is recognised by an event that Windows logs inside its `Present()` call. If that cannot be established, the monitor shows "No data" rather than a guess.
+
+The "DXGI, whole window" line is DXGI's own figure for comparison. With three swapchains, this line and the present statistics in Info are for the centre one, and say so. DXGI does not say which monitor it timed, and it has no figure when frames do not wait for vertical sync.
 
 ### Lost or missing events
 
@@ -93,3 +128,4 @@ If events are lost, or Windows delivers no display events at all, a likely cause
 
 - The Info section warns if the monitors are on different GPUs or run at different refresh rates. Either one makes the sync worse or makes it drift.
 - If the FPS is far above the refresh rate at sync interval 1, the driver or Windows is not honouring vsync for this window. Check the G-SYNC/VRR and vertical sync driver settings, or turn on the FPS limiter.
+- "Composition Swapchain API" in Info only reports whether Windows and the driver offer the newer API, which can flip at a set time. The program does not use it.

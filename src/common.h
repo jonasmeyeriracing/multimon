@@ -32,6 +32,20 @@ inline HRESULT LastErrorHr()
     return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
 }
 
+inline LONGLONG QpcNow()
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+inline LONGLONG QpcFrequency()
+{
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    return frequency.QuadPart;
+}
+
 inline std::string ToUtf8(const wchar_t* text)
 {
     const int size = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);

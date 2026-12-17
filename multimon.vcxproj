@@ -80,6 +80,7 @@
     <ClCompile Include="src\present_tracker.cpp" />
     <ClCompile Include="src\scene.cpp" />
     <ClCompile Include="src\ui.cpp" />
+    <ClCompile Include="src\vsync_clock.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="third_party\imgui\imgui.cpp">
@@ -113,6 +114,7 @@
     <ClInclude Include="src\scene.h" />
     <ClInclude Include="src\settings.h" />
     <ClInclude Include="src\ui.h" />
+    <ClInclude Include="src\vsync_clock.h" />
     <ClInclude Include="third_party\imgui\imconfig.h" />
     <ClInclude Include="third_party\imgui\imgui.h" />
     <ClInclude Include="third_party\imgui\imgui_internal.h" />

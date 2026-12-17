@@ -31,13 +31,6 @@ namespace
     const ULONGLONG kStaleMs = 3000;
     const ULONGLONG kHiddenCheckMs = 250;
 
-    LONGLONG QpcFrequency()
-    {
-        LARGE_INTEGER frequency;
-        QueryPerformanceFrequency(&frequency);
-        return frequency.QuadPart;
-    }
-
     double ToMs(LONGLONG ticks)
     {
         static const double msPerTick = 1000.0 / double(QpcFrequency());
@@ -228,6 +221,9 @@ void PresentTracker::SetLayout(const MonitorLayout& layout)
     const std::lock_guard lock(m_mutex);
     m_displays.clear();
     m_dwmDrawn = m_dwmFlipped = kNone;
+    const double refreshHz = layout.CentreMonitor().RefreshHz();
+    m_halfRefreshMs = refreshHz > 0.0 ? 500.0 / refreshHz : 0.0;
+    m_sameRefresh = m_finishedSameRefresh = {};
     for (const MonitorInfo& monitor : layout.monitors)
     {
         Display display;
@@ -239,10 +235,17 @@ void PresentTracker::SetLayout(const MonitorLayout& layout)
     }
 }
 
-void PresentTracker::AddPresent(const PresentRecord& record)
+void PresentTracker::AddPresents(const FramePresents& presents)
 {
     const std::lock_guard lock(m_mutex);
-    m_presents[record.frameNumber % kPresents] = { record };
+    // Present counts restart when the swapchains are recreated.
+    if (presents.swapChainSet != m_swapChainSet)
+        ForgetSurfaces();
+    m_swapChainSet = presents.swapChainSet;
+    m_swapChainCount = presents.count;
+    m_presentThread = GetCurrentThreadId();
+    m_newestFrame = presents.frameNumber;
+    m_frames[presents.frameNumber % kPresents] = { presents };
 }
 
 void PresentTracker::UpdateHidden(HWND hwnd)
@@ -270,6 +273,8 @@ TrackerStatus PresentTracker::Status() const
     status.noDisplayEvents = fresh && m_noDisplayEvents;
     for (const Display& display : m_displays)
         status.displays.push_back(fresh ? display.info : DisplayPresentInfo{});
+    if (fresh)
+        status.sameRefresh = m_finishedSameRefresh;
     return status;
 }
 
@@ -317,7 +322,8 @@ void PresentTracker::Start()
         m_lastPeriodTick = 0;
         m_sawVsync = false;
         m_dwmThread = 0;
-        FollowSurface(0);
+        ForgetSurfaces();
+        m_sameRefresh = {};
         for (Display& display : m_displays)
         {
             display.planesKnown = display.planesOn = 0;
@@ -391,43 +397,76 @@ void PresentTracker::OnEvent(const EVENT_RECORD& event)
     }
     else if (header.ProcessId == GetCurrentProcessId() && ReadEvent(event, 1, token))
     {
-        if (token.surfaceLuid != m_surfaceLuid)
-            FollowSurface(token.surfaceLuid);
-        if (!FindPresent(UINT(token.presentCount)))
-            FindFrameOffset(UINT(token.presentCount), now);
+        OnToken(token.surfaceLuid, UINT(token.presentCount), now, header.ThreadId);
     }
 }
 
-void PresentTracker::FollowSurface(uint64_t surfaceLuid)
+void PresentTracker::ForgetSurfaces()
 {
-    // Present counts restart when the swapchain is recreated, so forget everything about the old one.
-    m_surfaceLuid = surfaceLuid;
-    m_frameOffset.reset();
-    m_dwmPresent = 0;
+    m_surfaces = {};
     m_dwmDrawn = m_dwmFlipped = kNone;
     m_flips = {};
     for (Display& display : m_displays)
         display.lastShown = display.lastIndependent = 0;
 }
 
-void PresentTracker::FindFrameOffset(UINT presentCount, LONGLONG time)
+void PresentTracker::OnToken(uint64_t surfaceLuid, UINT presentCount, LONGLONG time, DWORD thread)
 {
-    // This event was logged inside Present(), so its frame is the last one that started before it.
-    const Present* latest = nullptr;
-    for (const Present& present : m_presents)
-        if (present.record.qpc && present.record.qpc <= time && (!latest || present.record.qpc > latest->record.qpc))
-            latest = &present;
-    if (latest && latest->record.presentCount == presentCount)
-        m_frameOffset = latest->record.frameNumber - presentCount;
+    const size_t known = FindSurface(surfaceLuid);
+    if (!surfaceLuid || !presentCount || (known != kNone && FindFrame(known, presentCount)))
+        return;
+
+    // This event was logged inside Present(), so it belongs to the last one that started before it.
+    const FramePresents* frame = nullptr;
+    for (uint64_t number = m_newestFrame; number && m_newestFrame - number < kPresents && !frame; --number)
+    {
+        const FramePresents& candidate = m_frames[number % kPresents].presents;
+        if (candidate.frameNumber == number && candidate.presents[0].start <= time)
+            frame = &candidate;
+    }
+    if (!frame || frame->swapChainSet != m_swapChainSet)
+        return;
+    size_t index = 0;
+    while (index + 1 < frame->count && frame->presents[index + 1].start <= time)
+        ++index;
+
+    // With several swapchains the counts can be equal, so only the call itself proves which one it was.
+    const PresentRecord& present = frame->presents[index];
+    const bool insideCall = thread == m_presentThread && time <= present.end;
+    if (present.presentCount != presentCount || (frame->count > 1 && !insideCall))
+        return;
+
+    Surface& surface = m_surfaces[index];
+    if (surface.luid && surface.luid != surfaceLuid)
+        ForgetSurfaces();
+    surface.luid = surfaceLuid;
+    surface.frameOffset = frame->frameNumber - presentCount;
 }
 
-PresentTracker::Present* PresentTracker::FindPresent(UINT presentCount)
+size_t PresentTracker::FindSurface(uint64_t surfaceLuid) const
 {
-    if (!m_frameOffset)
+    for (size_t i = 0; i < m_surfaces.size(); ++i)
+        if (surfaceLuid && m_surfaces[i].luid == surfaceLuid)
+            return i;
+    return kNone;
+}
+
+size_t PresentTracker::SurfaceOf(const Display& display) const
+{
+    // Swapchain i fills monitor i; a single monitor that shows all three follows the centre one.
+    if (m_swapChainCount == 1)
+        return 0;
+    return m_displays.size() == m_swapChainCount ? size_t(&display - m_displays.data()) : m_swapChainCount / 2;
+}
+
+PresentTracker::Frame* PresentTracker::FindFrame(size_t surface, UINT presentCount)
+{
+    if (!m_surfaces[surface].frameOffset)
         return nullptr;
-    const uint64_t frameNumber = *m_frameOffset + presentCount;
-    Present& present = m_presents[frameNumber % kPresents];
-    return present.record.frameNumber == frameNumber && present.record.presentCount == presentCount ? &present : nullptr;
+    const uint64_t frameNumber = *m_surfaces[surface].frameOffset + presentCount;
+    Frame& frame = m_frames[frameNumber % kPresents];
+    const bool found = frame.presents.frameNumber == frameNumber && frame.presents.swapChainSet == m_swapChainSet && frame.presents.presents[surface].presentCount == presentCount;
+    return found ? &frame : nullptr;
 }
 
 void PresentTracker::OnDwmEvent(const EVENT_RECORD& event)
@@ -437,8 +476,9 @@ void PresentTracker::OnDwmEvent(const EVENT_RECORD& event)
     const USHORT id = event.EventHeader.EventDescriptor.Id;
     if (id == kSurfaceUpdate && ReadEvent(event, 0, update))
     {
-        if (m_surfaceLuid && update.surfaceLuid == m_surfaceLuid)
-            m_dwmPresent = UINT(update.presentCount);
+        const size_t surface = FindSurface(update.surfaceLuid);
+        if (surface != kNone)
+            m_surfaces[surface].dwmPresent = UINT(update.presentCount);
     }
     else if (id == kDirtyRegion && ReadEvent(event, 0, region))
     {
@@ -508,11 +548,14 @@ void PresentTracker::OnKernelEvent(const EVENT_RECORD& event)
     case kIndependentFlip:
     {
         IndependentFlip flip;
-        if (!ReadEvent(event, 3, flip) || !m_surfaceLuid || flip.surfaceLuid != m_surfaceLuid)
+        if (!ReadEvent(event, 3, flip))
             break;
-        AddFlip({ flip.source, flip.sequence, flip.presentCount, flip.plane, false });
+        const size_t surface = FindSurface(flip.surfaceLuid);
+        if (surface == kNone)
+            break;
+        AddFlip({ flip.source, flip.sequence, flip.presentCount, flip.plane, false, surface });
         for (Display& display : m_displays)
-            if (display.source == flip.source)
+            if (display.source == flip.source && SurfaceOf(display) == surface)
                 display.lastIndependent = flip.presentCount;
         break;
     }
@@ -534,8 +577,10 @@ void PresentTracker::OnKernelEvent(const EVENT_RECORD& event)
             break;
         // DWM does not draw frames that this monitor already got by independent flip.
         const Display& display = m_displays[m_dwmFlipped];
-        if (m_dwmPresent > display.lastIndependent)
-            AddFlip({ display.source, packet.sequence, m_dwmPresent, 0, true });
+        const size_t surface = SurfaceOf(display);
+        const UINT presentCount = m_surfaces[surface].dwmPresent;
+        if (presentCount > display.lastIndependent)
+            AddFlip({ display.source, packet.sequence, presentCount, 0, true, surface });
         m_dwmFlipped = kNone;
         break;
     }
@@ -558,7 +603,10 @@ PresentTracker::Display* PresentTracker::FindDisplay(uint64_t adapter, UINT sour
 
 void PresentTracker::FlipShown(Display& display, UINT sequence, LONGLONG time, bool tearing)
 {
-    const auto flip = std::find_if(m_flips.begin(), m_flips.end(), [&](const Flip& f) { return f.presentCount && f.source == display.source && f.sequence == sequence; });
+    const auto flip = std::find_if(m_flips.begin(), m_flips.end(), [&](const Flip& f)
+    {
+        return f.presentCount && f.source == display.source && f.sequence == sequence && f.surface == SurfaceOf(display);
+    });
     if (flip == m_flips.end())
         return;
 
@@ -580,13 +628,15 @@ void PresentTracker::FlipShown(Display& display, UINT sequence, LONGLONG time, b
 void PresentTracker::CountFrame(Display& display, UINT presentCount, LONGLONG time)
 {
     // Only the first time that a frame appears on a monitor counts.
-    Present* present = FindPresent(presentCount);
-    if (presentCount <= display.lastShown || !present || time < present->record.qpc)
+    const size_t surface = SurfaceOf(display);
+    Frame* frame = FindFrame(surface, presentCount);
+    if (presentCount <= display.lastShown || !frame || time < frame->presents.presents[surface].start)
         return;
     display.lastShown = presentCount;
-    display.frameNumber = present->record.frameNumber;
+    display.frameNumber = frame->presents.frameNumber;
 
-    const double ms = ToMs(time - present->record.qpc);
+    // The frame's first Present starts the clock, so that the monitors can be compared.
+    const double ms = ToMs(time - frame->presents.presents[0].start);
     display.low = display.samples ? std::min(display.low, ms) : ms;
     display.high = display.samples ? std::max(display.high, ms) : ms;
     display.sum += ms;
@@ -595,14 +645,22 @@ void PresentTracker::CountFrame(Display& display, UINT presentCount, LONGLONG ti
     // Offsets compare the same frame on both monitors, whichever of them shows it first.
     const size_t index = &display - m_displays.data();
     const size_t centre = m_displays.size() / 2;
-    present->shown[index] = time;
+    frame->shown[index] = time;
     for (size_t i = 0; i < m_displays.size(); ++i)
     {
-        if (i == centre || (index != centre && index != i) || !present->shown[i] || !present->shown[centre])
+        if (i == centre || (index != centre && index != i) || !frame->shown[i] || !frame->shown[centre])
             continue;
-        m_displays[i].offsetSum += ToMs(present->shown[i] - present->shown[centre]);
+        m_displays[i].offsetSum += ToMs(frame->shown[i] - frame->shown[centre]);
         ++m_displays[i].sharedFrames;
     }
+
+    const auto [first, last] = std::minmax_element(frame->shown.begin(), frame->shown.end());
+    if (m_displays.size() != frame->shown.size() || !*first || m_halfRefreshMs <= 0.0)
+        return;
+    const double spread = ToMs(*last - *first);
+    ++m_sameRefresh.frames;
+    m_sameRefresh.together += spread < m_halfRefreshMs;
+    m_sameRefresh.worstSpreadMs = std::max(m_sameRefresh.worstSpreadMs, spread);
 }
 
 ULONG PresentTracker::QueryLostEvents() const
@@ -627,6 +685,10 @@ void PresentTracker::FinishPeriod()
     m_lostEvents = std::max(m_lostEvents, lostEvents);
     m_noDisplayEvents = !m_sawVsync;
     m_sawVsync = false;
+    // A covered monitor shows nothing of our window, so its times do not count.
+    const bool hidden = std::any_of(m_displays.begin(), m_displays.end(), [](const Display& display) { return display.hidden; });
+    m_finishedSameRefresh = hidden ? SameRefreshInfo{} : m_sameRefresh;
+    m_sameRefresh = {};
     for (Display& display : m_displays)
     {
         UINT flips = 0;
@@ -668,29 +730,27 @@ void PresentTracker::FinishPeriod()
 
 void WindowLatency::Sample(const Gpu& gpu)
 {
-    LARGE_INTEGER now, frequency;
-    QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&frequency);
+    const LONGLONG now = QpcNow();
 
     // The sync time belongs to the frame only if its refresh is also the latest one.
     DXGI_FRAME_STATISTICS stats = {};
-    if (SUCCEEDED(gpu.SwapChain()->GetFrameStatistics(&stats)) && stats.PresentCount != m_lastCount && stats.PresentRefreshCount == stats.SyncRefreshCount)
+    if (SUCCEEDED(gpu.CentreSwapChain()->GetFrameStatistics(&stats)) && stats.PresentCount != m_lastCount && stats.PresentRefreshCount == stats.SyncRefreshCount)
     {
-        if (const PresentRecord* present = gpu.FindPresent(stats.PresentCount))
+        if (const FramePresents* frame = gpu.FindPresents(stats.PresentCount))
         {
-            const double ms = double(stats.SyncQPCTime.QuadPart - present->qpc) * 1000.0 / double(frequency.QuadPart);
+            const double ms = ToMs(stats.SyncQPCTime.QuadPart - frame->presents[0].start);
             // Negative means the frame was dated to a sync that began before Present was called.
             m_sawNegative |= ms < 0.0;
             m_low = m_samples ? std::min(m_low, ms) : ms;
             m_high = m_samples ? std::max(m_high, ms) : ms;
             m_sum += ms;
             ++m_samples;
-            m_lastFrame = present->frameNumber;
+            m_lastFrame = frame->frameNumber;
         }
         m_lastCount = stats.PresentCount;
     }
 
-    if (now.QuadPart - m_periodStart >= frequency.QuadPart)
+    if (now - m_periodStart >= QpcFrequency())
     {
         m_skipsVsync = m_sawNegative;
         m_valid = m_samples > 0 && !m_sawNegative;
@@ -700,7 +760,7 @@ void WindowLatency::Sample(const Gpu& gpu)
             m_minMs = m_low;
             m_maxMs = m_high;
         }
-        m_periodStart = now.QuadPart;
+        m_periodStart = now;
         m_samples = 0;
         m_sum = 0.0;
         m_sawNegative = false;

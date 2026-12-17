@@ -1,4 +1,4 @@
-// Per-monitor latency and flip mode from our own ETW session, plus DXGI's whole-window latency.
+// Per-monitor latency and flip mode from our own ETW session, plus DXGI's own latency figure.
 #pragma once
 
 #include "gpu.h"
@@ -36,6 +36,13 @@ struct DisplayPresentInfo
     double offsetMs = 0.0;
 };
 
+// Frames that were shown on all three monitors, and how many reached them within half a refresh.
+struct SameRefreshInfo
+{
+    UINT frames = 0, together = 0;
+    double worstSpreadMs = 0.0;
+};
+
 struct TrackerStatus
 {
     bool running = false;
@@ -43,6 +50,7 @@ struct TrackerStatus
     ULONG lostEvents = 0;
     bool noDisplayEvents = false;
     std::vector<DisplayPresentInfo> displays;
+    SameRefreshInfo sameRefresh;
 };
 
 class PresentTracker
@@ -58,8 +66,8 @@ public:
 
     void SetLayout(const MonitorLayout& layout);
 
-    // Call after every Present, so that events can be matched to our frame numbers.
-    void AddPresent(const PresentRecord& record);
+    // Call after every frame's presents, so that events can be matched to our frame numbers.
+    void AddPresents(const FramePresents& presents);
 
     // Cheap to call every frame; notes which monitors show nothing of our window.
     void UpdateHidden(HWND hwnd);
@@ -71,10 +79,18 @@ private:
     static constexpr size_t kFlips = 64;
     static constexpr size_t kNone = SIZE_MAX;
 
-    struct Present
+    struct Frame
     {
-        PresentRecord record;
+        FramePresents presents;
         std::array<LONGLONG, 3> shown = {};
+    };
+
+    // One swapchain as ETW sees it, and what DWM last took from it.
+    struct Surface
+    {
+        uint64_t luid = 0;
+        std::optional<uint64_t> frameOffset;
+        UINT dwmPresent = 0;
     };
 
     // A flip on its way to a monitor, identified by the kernel's submit sequence.
@@ -84,6 +100,7 @@ private:
         UINT presentCount = 0;
         UINT layer = 0;
         bool composed = false;
+        size_t surface = 0;
     };
 
     struct Display
@@ -115,9 +132,11 @@ private:
     void OnEvent(const EVENT_RECORD& event);
     void OnKernelEvent(const EVENT_RECORD& event);
     void OnDwmEvent(const EVENT_RECORD& event);
-    void FollowSurface(uint64_t surfaceLuid);
-    void FindFrameOffset(UINT presentCount, LONGLONG time);
-    Present* FindPresent(UINT presentCount);
+    void ForgetSurfaces();
+    void OnToken(uint64_t surfaceLuid, UINT presentCount, LONGLONG time, DWORD thread);
+    size_t FindSurface(uint64_t surfaceLuid) const;
+    size_t SurfaceOf(const Display& display) const;
+    Frame* FindFrame(size_t surface, UINT presentCount);
     void AddFlip(const Flip& flip);
     Display* FindDisplay(uint64_t adapter, UINT source);
     void FlipShown(Display& display, UINT sequence, LONGLONG time, bool tearing);
@@ -137,16 +156,20 @@ private:
     ULONG m_lostEvents = 0;
     bool m_sawVsync = false, m_noDisplayEvents = false;
     ULONGLONG m_lastPeriodTick = 0, m_lastHiddenTick = 0;
-    uint64_t m_surfaceLuid = 0;
-    std::optional<uint64_t> m_frameOffset;
+    std::array<Surface, kMaxSwapChains> m_surfaces;
+    UINT m_swapChainSet = 0, m_swapChainCount = 1;
 
-    // What DWM last took from our swapchain, drew and flipped, all on its one render thread.
+    // What DWM last drew and flipped, all on its one render thread.
     DWORD m_dwmThread = 0;
-    UINT m_dwmPresent = 0;
     size_t m_dwmDrawn = kNone, m_dwmFlipped = kNone;
 
     std::vector<Display> m_displays;
-    std::vector<Present> m_presents = std::vector<Present>(kPresents);
+    double m_halfRefreshMs = 0.0;
+    SameRefreshInfo m_sameRefresh, m_finishedSameRefresh;
+
+    std::vector<Frame> m_frames = std::vector<Frame>(kPresents);
+    uint64_t m_newestFrame = 0;
+    DWORD m_presentThread = 0;
     std::array<Flip, kFlips> m_flips = {};
     size_t m_nextFlip = 0;
 };

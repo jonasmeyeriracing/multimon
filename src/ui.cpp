@@ -62,6 +62,19 @@ namespace
         }
     }
 
+    const char* YesNo(bool value)
+    {
+        return value ? "yes" : "no";
+    }
+
+    void CompositionSupport(const CompositionSwapChainSupport& support)
+    {
+        if (FAILED(support.factoryResult))
+            ImGui::TextWrapped("Composition Swapchain API: no factory (0x%08X)", unsigned(support.factoryResult));
+        else
+            ImGui::TextWrapped("Composition Swapchain API: factory created, supported: %s, with independent flip: %s", YesNo(support.supported), YesNo(support.independentFlip));
+    }
+
     void PresentStatistics(IDXGISwapChain3* swapChain)
     {
         UINT lastPresent = 0;
@@ -115,7 +128,8 @@ void Ui::Init(HWND hwnd, const Gpu& gpu)
     ImGui_ImplDX12_InitInfo info;
     info.Device = gpu.Device();
     info.CommandQueue = gpu.Queue();
-    info.NumFramesInFlight = kFrameSlots;
+    // The backend moves to its next buffers on every draw, so count one per target.
+    info.NumFramesInFlight = kFrameSlots * kMaxSwapChains;
     info.RTVFormat = kBackBufferFormat;
     info.DSVFormat = kDepthFormat;
     info.UserData = this;
@@ -139,6 +153,12 @@ void Ui::Init(HWND hwnd, const Gpu& gpu)
     m_initialised = true;
 }
 
+void Ui::SetWindow(HWND hwnd)
+{
+    ImGui_ImplWin32_Shutdown();
+    ImGui_ImplWin32_Init(hwnd);
+}
+
 void Ui::SetLayout(const MonitorLayout& layout)
 {
     m_scale = ImGui_ImplWin32_GetDpiScaleForMonitor(layout.CentreMonitor().handle);
@@ -150,7 +170,7 @@ void Ui::SetLayout(const MonitorLayout& layout)
     m_placeWindow = true;
 }
 
-void Ui::Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings, const PresentTracker& tracker)
+void Ui::Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings, const FeatureStatus& features, const PresentTracker& tracker)
 {
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -174,11 +194,11 @@ void Ui::Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, 
             if (layout.splitSingleMonitor)
                 Warning("Fewer than 3 side-by-side monitors found. Showing 3 views on the primary monitor instead.");
             DisplaysSection(settings, layout, gpu, tracker);
-            PresentSection(settings, gpu);
+            PresentSection(settings, gpu, timings, features);
             ViewsSection(settings);
             SceneSection(settings);
             SyncLineSection(settings, layout, timings);
-            InfoSection(layout, gpu, timings);
+            InfoSection(settings, layout, gpu, timings);
             ImGui::PopItemWidth();
         }
         ImGui::End();
@@ -217,12 +237,44 @@ void Ui::AddFrameNumber(uint64_t number, const RECT& bar, const float barColour[
     }
 }
 
-void Ui::Render(ID3D12GraphicsCommandList* cmd)
+void Ui::Render(const FrameTargets& frame)
 {
     ImGui::Render();
     ID3D12DescriptorHeap* heaps[] = { m_srvHeap.Get() };
-    cmd->SetDescriptorHeaps(1, heaps);
-    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cmd);
+    frame.cmd->SetDescriptorHeaps(1, heaps);
+
+    ImDrawData& drawData = *ImGui::GetDrawData();
+    const ImVec2 displayPos = drawData.DisplayPos, displaySize = drawData.DisplaySize;
+    std::vector<ImVec4> clipRects;
+    for (const ImDrawList* list : drawData.CmdLists)
+        for (const ImDrawCmd& command : list->CmdBuffer)
+            clipRects.push_back(command.ClipRect);
+
+    for (const RenderTarget& target : frame.targets)
+    {
+        const ImVec4 area = { float(target.rect.left), float(target.rect.top), float(target.rect.right), float(target.rect.bottom) };
+        drawData.DisplayPos = { area.x, area.y };
+        drawData.DisplaySize = { area.z - area.x, area.w - area.y };
+        // The backend does not clip to the target, which would give negative scissor rectangles.
+        size_t next = 0;
+        for (ImDrawList* list : drawData.CmdLists)
+        {
+            for (ImDrawCmd& command : list->CmdBuffer)
+            {
+                const ImVec4& clip = clipRects[next++];
+                command.ClipRect = { std::max(clip.x, area.x), std::max(clip.y, area.y), std::min(clip.z, area.z), std::min(clip.w, area.w) };
+            }
+        }
+        frame.cmd->OMSetRenderTargets(1, &target.rtv, FALSE, &target.dsv);
+        ImGui_ImplDX12_RenderDrawData(&drawData, frame.cmd);
+    }
+
+    drawData.DisplayPos = displayPos;
+    drawData.DisplaySize = displaySize;
+    size_t next = 0;
+    for (ImDrawList* list : drawData.CmdLists)
+        for (ImDrawCmd& command : list->CmdBuffer)
+            command.ClipRect = clipRects[next++];
 }
 
 void Ui::DisplaysSection(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const PresentTracker& tracker)
@@ -235,6 +287,7 @@ void Ui::DisplaysSection(Settings& settings, const MonitorLayout& layout, const 
     ImGui::SetItemTooltip("%s",
         "Averages over one second, shown up to two seconds late.\n"
         "Latency: from calling Present() to the vertical sync that starts this frame's scanout, with the range below it.\n"
+        "With three swapchains it starts at the first of the frame's three Present() calls, so that the monitors can be compared.\n"
         "With tearing there is no vertical sync to wait for, so it ends when the display switches to the new frame.\n"
         "vs centre: how much later (+) or earlier (-) the same frame reaches this monitor than the centre one.\n"
         "Frame: the frame number on each monitor at one moment.\n"
@@ -274,17 +327,36 @@ void Ui::DisplaysSection(Settings& settings, const MonitorLayout& layout, const 
         ImGui::EndTable();
     }
 
-    m_windowLatency.Sample(gpu);
-    if (m_windowLatency.Valid())
-        ImGui::TextWrapped("DXGI, whole window: %.2f ms (%.2f - %.2f), frame %06llu", m_windowLatency.AverageMs(), m_windowLatency.MinMs(), m_windowLatency.MaxMs(), m_windowLatency.LastFrame());
+    const SameRefreshInfo& same = status.sameRefresh;
+    if (same.frames)
+        ImGui::TextWrapped("All three within half a refresh: %.1f%% of frames, worst spread %.2f ms", 100.0 * same.together / same.frames, same.worstSpreadMs);
     else
-        ImGui::TextWrapped("DXGI, whole window: no data%s", m_windowLatency.SkipsVsync() ? ", frames do not wait for vertical sync" : "");
+        ImGui::TextWrapped("All three within half a refresh: no data");
+
+    m_windowLatency.Sample(gpu);
+    const char* source = settings.presentMode == PresentMode::OneSwapChain ? "whole window" : "centre swapchain";
+    if (m_windowLatency.Valid())
+        ImGui::TextWrapped("DXGI, %s: %.2f ms (%.2f - %.2f), frame %06llu", source, m_windowLatency.AverageMs(), m_windowLatency.MinMs(), m_windowLatency.MaxMs(), m_windowLatency.LastFrame());
+    else
+        ImGui::TextWrapped("DXGI, %s: no data%s", source, m_windowLatency.SkipsVsync() ? ", frames do not wait for vertical sync" : "");
 }
 
-void Ui::PresentSection(Settings& settings, const Gpu& gpu)
+void Ui::PresentSection(Settings& settings, const Gpu& gpu, const FrameTimings& timings, const FeatureStatus& features)
 {
     if (!ImGui::CollapsingHeader("Present", ImGuiTreeNodeFlags_DefaultOpen))
         return;
+    if (ImGui::RadioButton("One swapchain", settings.presentMode == PresentMode::OneSwapChain))
+        settings.presentMode = PresentMode::OneSwapChain;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Three swapchains (M)", settings.presentMode == PresentMode::ThreeSwapChains))
+        settings.presentMode = PresentMode::ThreeSwapChains;
+    ImGui::Checkbox("Mark as fullscreen for the taskbar", &settings.markFullscreen);
+    if (FAILED(features.markFullscreen))
+    {
+        Warning("Windows did not accept the fullscreen mark.");
+        ImGui::Text("Error 0x%08X", unsigned(features.markFullscreen));
+    }
+
     ImGui::SliderInt("Sync interval", &settings.syncInterval, 0, 4, "%d", ImGuiSliderFlags_AlwaysClamp);
     ImGui::BeginDisabled(!gpu.TearingSupported() || settings.syncInterval != 0);
     ImGui::Checkbox("Allow tearing (interval 0 only)", &settings.allowTearing);
@@ -299,6 +371,19 @@ void Ui::PresentSection(Settings& settings, const Gpu& gpu)
     ImGui::SliderFloat("Target FPS", &settings.targetFps, 10.0f, 1000.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
     ImGui::EndDisabled();
     ImGui::TextWrapped("Ctrl+click to type a value. The limiter is not vsync and is not locked to any monitor, so a target near the refresh rate slowly drifts against it.");
+
+    const char* timingNames[] = { "Right away", "After the GPU finishes", "After the GPU, clear of vsync" };
+    int timing = int(settings.presentTiming);
+    if (ImGui::Combo("Present timing", &timing, timingNames, _countof(timingNames)))
+        settings.presentTiming = PresentTiming(timing);
+    if (settings.presentTiming != PresentTiming::AfterGpuClearOfVsync)
+        return;
+    ImGui::SliderFloat("Vsync guard", &settings.vsyncGuardMs, 0.1f, 3.0f, "%.2f ms", ImGuiSliderFlags_AlwaysClamp);
+    if (features.vsyncsKnown)
+        ImGui::Text("Held: %.1f frames per second", timings.heldPerSecond);
+    else
+        Warning("No recent vsync times from every monitor, so no frames are held.");
+    ImGui::TextWrapped("Vsyncs are predicted from a fixed refresh rate, so this does not work with G-SYNC/VRR.");
 }
 
 void Ui::ViewsSection(Settings& settings)
@@ -357,7 +442,7 @@ void Ui::SyncLineSection(Settings& settings, const MonitorLayout& layout, const 
     }
 }
 
-void Ui::InfoSection(const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings)
+void Ui::InfoSection(const Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings)
 {
     if (!ImGui::CollapsingHeader("Info", ImGuiTreeNodeFlags_DefaultOpen))
         return;
@@ -374,10 +459,13 @@ void Ui::InfoSection(const MonitorLayout& layout, const Gpu& gpu, const FrameTim
         Warning("The monitors run at different refresh rates, so their scanout drifts apart.");
 
     ImGui::Text("%.1f FPS, %.3f ms CPU per frame (excluding waits)", timings.fps, timings.cpuMs);
-    PresentStatistics(gpu.SwapChain());
+    if (settings.presentMode == PresentMode::ThreeSwapChains)
+        ImGui::TextUnformatted("Centre swapchain:");
+    PresentStatistics(gpu.CentreSwapChain());
     const RECT& window = layout.windowRect;
     ImGui::Text("Window: %ld x %ld at (%ld, %ld)", window.right - window.left, window.bottom - window.top, window.left, window.top);
     ImGui::Text("Rendering on: %s", gpu.AdapterName().c_str());
+    CompositionSupport(gpu.CompositionSupport());
     for (const MonitorInfo& monitor : layout.monitors)
     {
         ImGui::Separator();

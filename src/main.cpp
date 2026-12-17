@@ -1,4 +1,4 @@
-// Presents one swapchain across three monitors, like iRacing's triple-screen mode.
+// Fills three monitors with one window and one or three swapchains, like iRacing's triple-screen mode.
 #include "frame_limiter.h"
 #include "gpu.h"
 #include "monitors.h"
@@ -6,9 +6,11 @@
 #include "scene.h"
 #include "settings.h"
 #include "ui.h"
+#include "vsync_clock.h"
 
 #include <algorithm>
 #include <math.h>
+#include <shobjidl_core.h>
 #include <stdio.h>
 
 #include "imgui.h"
@@ -31,6 +33,8 @@ namespace
             g_settings.showUi = !g_settings.showUi;
         else if (key == 'L')
             g_settings.showSyncLine = !g_settings.showSyncLine;
+        else if (key == 'M')
+            g_settings.presentMode = g_settings.presentMode == PresentMode::OneSwapChain ? PresentMode::ThreeSwapChains : PresentMode::OneSwapChain;
     }
 
     LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
@@ -57,7 +61,7 @@ namespace
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
 
-    HWND CreateSpanningWindow(const RECT& rect)
+    void RegisterWindowClass()
     {
         WNDCLASSEXW windowClass = {};
         windowClass.cbSize = sizeof(windowClass);
@@ -68,13 +72,60 @@ namespace
         windowClass.lpszClassName = L"multimon";
         if (!RegisterClassExW(&windowClass))
             throw HrError{ LastErrorHr(), "RegisterClassEx" };
+    }
 
-        HWND hwnd = CreateWindowExW(0, windowClass.lpszClassName, L"multimon", WS_POPUP | WS_MINIMIZEBOX,
-            rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, windowClass.hInstance, nullptr);
+    HWND CreateSpanningWindow(const RECT& rect)
+    {
+        // DirectComposition fills the whole window, so it needs no bitmap of its own.
+        const DWORD exStyle = g_settings.presentMode == PresentMode::ThreeSwapChains ? WS_EX_NOREDIRECTIONBITMAP : 0;
+        HWND hwnd = CreateWindowExW(exStyle, L"multimon", L"multimon", WS_POPUP | WS_MINIMIZEBOX,
+            rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!hwnd)
             throw HrError{ LastErrorHr(), "CreateWindowEx" };
         return hwnd;
     }
+
+    // Tells the taskbar whether our window is fullscreen; needs COM on this thread.
+    class TaskbarMark
+    {
+    public:
+        // Cheap to call every frame.
+        HRESULT Update(HWND hwnd, bool fullscreen)
+        {
+            if (hwnd == m_hwnd && fullscreen == m_fullscreen)
+                return m_result;
+            // A new window starts without the mark.
+            if (hwnd != m_hwnd)
+                m_marked = false;
+            m_hwnd = hwnd;
+            m_fullscreen = fullscreen;
+            m_result = fullscreen != m_marked ? Mark() : S_OK;
+            if (SUCCEEDED(m_result))
+                m_marked = fullscreen;
+            return m_result;
+        }
+
+    private:
+        HRESULT Mark()
+        {
+            if (!m_taskbar)
+            {
+                ComPtr<ITaskbarList2> taskbar;
+                HRESULT hr = CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&taskbar));
+                if (SUCCEEDED(hr))
+                    hr = taskbar->HrInit();
+                if (FAILED(hr))
+                    return hr;
+                m_taskbar = taskbar;
+            }
+            return m_taskbar->MarkFullscreenWindow(m_hwnd, m_fullscreen);
+        }
+
+        ComPtr<ITaskbarList2> m_taskbar;
+        HWND m_hwnd = nullptr;
+        bool m_fullscreen = false, m_marked = false;
+        HRESULT m_result = S_OK;
+    };
 
     // Returns the adapter that owns the most chosen monitors, or null if unknown.
     const LUID* FindBestAdapter(const MonitorLayout& layout)
@@ -98,11 +149,35 @@ namespace
     SwapChainConfig MakeSwapChainConfig(const MonitorLayout& layout)
     {
         SwapChainConfig config;
-        config.width = UINT(layout.windowRect.right - layout.windowRect.left);
-        config.height = UINT(layout.windowRect.bottom - layout.windowRect.top);
+        config.composition = g_settings.presentMode == PresentMode::ThreeSwapChains;
+        if (config.composition)
+        {
+            for (const RECT& view : layout.viewRects)
+                config.areas.push_back({ view.left, view.top, UINT(view.right - view.left), UINT(view.bottom - view.top) });
+        }
+        else
+        {
+            const RECT& window = layout.windowRect;
+            config.areas.push_back({ 0, 0, UINT(window.right - window.left), UINT(window.bottom - window.top) });
+        }
         config.bufferCount = UINT(g_settings.bufferCount);
         config.maxFrameLatency = UINT(g_settings.maxFrameLatency);
         return config;
+    }
+
+    // The window style depends on the mode and is fixed at creation, so a mode switch needs a new window.
+    void ReplaceWindow(HWND& hwnd, const MonitorLayout& layout, Gpu& gpu, Ui& ui)
+    {
+        gpu.ReleaseWindow();
+        const HWND old = hwnd;
+        hwnd = CreateSpanningWindow(layout.windowRect);
+        ui.SetWindow(hwnd);
+        // Taking over the old window's place and focus before it goes keeps other windows from getting them.
+        SetWindowPos(hwnd, old, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (GetForegroundWindow() == old)
+            SetForegroundWindow(hwnd);
+        DestroyWindow(old);
+        gpu.AttachWindow(hwnd, MakeSwapChainConfig(layout));
     }
 
     // Seconds since the previous call, from QPC.
@@ -133,32 +208,53 @@ namespace
         return { 0, top, width, top + thickness };
     }
 
-    void DrawSyncLine(const FrameTargets& frame, const RECT& bar)
+    // Cuts a window rectangle to the target and moves it there; false if nothing is left.
+    bool ToTarget(const RECT& rect, const RenderTarget& target, RECT& result)
     {
-        const float colour[4] = { g_settings.lineColour[0], g_settings.lineColour[1], g_settings.lineColour[2], 1.0f };
-        frame.cmd->ClearRenderTargetView(frame.rtv, colour, 1, &bar);
+        if (!IntersectRect(&result, &rect, &target.rect))
+            return false;
+        OffsetRect(&result, -target.rect.left, -target.rect.top);
+        return true;
     }
 
-    void DrawViews(const FrameTargets& frame, const Scene& scene, const MonitorLayout& layout)
+    void DrawSyncLine(ID3D12GraphicsCommandList* cmd, const RenderTarget& target, const RECT& bar)
+    {
+        const float colour[4] = { g_settings.lineColour[0], g_settings.lineColour[1], g_settings.lineColour[2], 1.0f };
+        RECT rect;
+        if (ToTarget(bar, target, rect))
+            cmd->ClearRenderTargetView(target.rtv, colour, 1, &rect);
+    }
+
+    void DrawViews(ID3D12GraphicsCommandList* cmd, const RenderTarget& target, const Scene& scene, const MonitorLayout& layout)
     {
         // Matches the fog colour in common.hlsli after gamma.
         const float sky[4] = { 0.351f, 0.409f, 0.502f, 1.0f };
-        frame.cmd->ClearRenderTargetView(frame.rtv, sky, 3, layout.viewRects);
-        frame.cmd->ClearDepthStencilView(frame.dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        cmd->ClearDepthStencilView(target.dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
         for (int i = 0; i < 3; ++i)
-            scene.DrawView(frame.cmd, layout.viewRects[i], float(i - 1) * g_settings.sideYawDegrees, g_settings.horizontalFovDegrees);
+        {
+            RECT view;
+            if (!ToTarget(layout.viewRects[i], target, view))
+                continue;
+            cmd->ClearRenderTargetView(target.rtv, sky, 1, &view);
+            scene.DrawView(cmd, view, float(i - 1) * g_settings.sideYawDegrees, g_settings.horizontalFovDegrees);
+        }
     }
 
-    void MainLoop(HWND hwnd, MonitorLayout& layout, Gpu& gpu, Scene& scene, Ui& ui, PresentTracker& tracker)
+    void MainLoop(HWND& hwnd, MonitorLayout& layout, Gpu& gpu, Scene& scene, Ui& ui, PresentTracker& tracker)
     {
         LARGE_INTEGER frameClock = {};
         Tick(frameClock);
         double animationTime = 0.0, lineTravel = 0.0;
         double fpsTime = 0.0, cpuTime = 0.0;
-        int fpsFrames = 0;
+        int fpsFrames = 0, heldFrames = 0;
         uint64_t frameNumber = 0;
+        PresentMode presentMode = g_settings.presentMode;
         FrameTimings timings;
+        FeatureStatus features;
         FrameLimiter limiter;
+        TaskbarMark taskbarMark;
+        VsyncClock vsyncClock;
+        vsyncClock.SetLayout(layout);
 
         while (g_running)
         {
@@ -191,8 +287,17 @@ namespace
                     SetWindowPos(hwnd, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
                     ui.SetLayout(layout);
                     tracker.SetLayout(layout);
+                    vsyncClock.SetLayout(layout);
                 }
             }
+            if (presentMode != g_settings.presentMode)
+            {
+                presentMode = g_settings.presentMode;
+                ReplaceWindow(hwnd, layout, gpu, ui);
+            }
+            features.markFullscreen = taskbarMark.Update(hwnd, g_settings.markFullscreen);
+            vsyncClock.SetEnabled(g_settings.presentTiming == PresentTiming::AfterGpuClearOfVsync);
+            features.vsyncsKnown = vsyncClock.Known();
             tracker.SetEnabled(g_settings.trackDisplays);
             gpu.Configure(MakeSwapChainConfig(layout));
             gpu.WaitForFrameLatency();
@@ -207,26 +312,41 @@ namespace
             if (!g_settings.pauseAnimation)
                 animationTime += std::min(delta, 0.1) * g_settings.animationSpeed;
 
-            ui.Build(g_settings, layout, gpu, timings, tracker);
+            ui.Build(g_settings, layout, gpu, timings, features, tracker);
             const RECT lineBar = SyncLineBar(layout, lineTravel);
             if (g_settings.showSyncLine)
                 ui.AddFrameNumber(frameNumber, lineBar, g_settings.lineColour, layout);
 
             const FrameTargets frame = gpu.BeginFrame();
             const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-            frame.cmd->ClearRenderTargetView(frame.rtv, black, 0, nullptr);
-            if (!g_settings.showSyncLine || !g_settings.blackBackground)
-            {
+            const bool drawScene = !g_settings.showSyncLine || !g_settings.blackBackground;
+            if (drawScene)
                 scene.Update(animationTime, g_settings.sphereCount, frame.slot);
-                DrawViews(frame, scene, layout);
+            for (const RenderTarget& target : frame.targets)
+            {
+                frame.cmd->OMSetRenderTargets(1, &target.rtv, FALSE, &target.dsv);
+                frame.cmd->ClearRenderTargetView(target.rtv, black, 0, nullptr);
+                if (drawScene)
+                    DrawViews(frame.cmd, target, scene, layout);
+                if (g_settings.showSyncLine)
+                    DrawSyncLine(frame.cmd, target, lineBar);
             }
-            if (g_settings.showSyncLine)
-                DrawSyncLine(frame, lineBar);
-            ui.Render(frame.cmd);
+            ui.Render(frame);
 
             cpuTime += Tick(cpuClock);
-            gpu.EndFrame(UINT(g_settings.syncInterval), g_settings.allowTearing, frameNumber);
-            tracker.AddPresent(gpu.LastPresent());
+            gpu.Submit();
+            if (g_settings.presentTiming != PresentTiming::RightAway)
+                gpu.WaitForIdle();
+            if (g_settings.presentTiming == PresentTiming::AfterGpuClearOfVsync)
+            {
+                if (const double until = vsyncClock.HoldUntil(g_settings.vsyncGuardMs))
+                {
+                    limiter.WaitUntil(until);
+                    ++heldFrames;
+                }
+            }
+            gpu.Present(UINT(g_settings.syncInterval), g_settings.allowTearing, frameNumber);
+            tracker.AddPresents(gpu.LastPresents());
             tracker.UpdateHidden(hwnd);
 
             fpsTime += delta;
@@ -235,8 +355,9 @@ namespace
             {
                 timings.fps = fpsFrames / fpsTime;
                 timings.cpuMs = cpuTime * 1000.0 / fpsFrames;
+                timings.heldPerSecond = heldFrames / fpsTime;
                 fpsTime = cpuTime = 0.0;
-                fpsFrames = 0;
+                fpsFrames = heldFrames = 0;
             }
         }
     }
@@ -272,6 +393,7 @@ namespace
             try
             {
                 MonitorLayout layout = ChooseLayout(EnumerateMonitors());
+                RegisterWindowClass();
                 hwnd = CreateSpanningWindow(layout.windowRect);
                 gpu.Init(hwnd, FindBestAdapter(layout), MakeSwapChainConfig(layout));
                 scene.Init(gpu.Device());
@@ -295,7 +417,10 @@ namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const std::string error = Run();
+    if (SUCCEEDED(com))
+        CoUninitialize();
     ReportLiveObjects();
     if (error.empty())
         return 0;

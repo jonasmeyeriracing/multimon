@@ -1,21 +1,9 @@
 // Sleeps on a waitable timer, then spins on QPC up to an ideal deadline.
 #include "frame_limiter.h"
 
-namespace
-{
-    double QpcNow()
-    {
-        LARGE_INTEGER now;
-        QueryPerformanceCounter(&now);
-        return double(now.QuadPart);
-    }
-}
-
 FrameLimiter::FrameLimiter()
 {
-    LARGE_INTEGER frequency;
-    QueryPerformanceFrequency(&frequency);
-    m_ticksPerSecond = double(frequency.QuadPart);
+    m_ticksPerSecond = double(QpcFrequency());
 
     // The spin has to cover how late each kind of timer can wake up.
     m_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -40,15 +28,19 @@ void FrameLimiter::Wait(double targetFps)
     const double period = m_ticksPerSecond / targetFps;
     m_deadline += period;
 
-    const double now = QpcNow();
+    const double now = double(QpcNow());
     if (now - m_deadline > period)
     {
         // Too far behind after a stall or a pause, so restart here instead of catching up.
         m_deadline = now;
         return;
     }
+    WaitUntil(m_deadline);
+}
 
-    const double sleepSeconds = (m_deadline - now) / m_ticksPerSecond - m_spinSeconds;
+void FrameLimiter::WaitUntil(double deadline)
+{
+    const double sleepSeconds = (deadline - double(QpcNow())) / m_ticksPerSecond - m_spinSeconds;
     if (m_timer && sleepSeconds > 0.0)
     {
         // Negative due times are relative, in units of 100 ns.
@@ -57,6 +49,6 @@ void FrameLimiter::Wait(double targetFps)
         if (SetWaitableTimer(m_timer, &dueTime, 0, nullptr, nullptr, FALSE))
             WaitForSingleObject(m_timer, INFINITE);
     }
-    while (QpcNow() < m_deadline)
+    while (double(QpcNow()) < deadline)
         YieldProcessor();
 }

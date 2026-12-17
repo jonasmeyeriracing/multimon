@@ -1,27 +1,28 @@
-// D3D12 device, swapchain and frame pacing implementation.
+// D3D12 device, swapchains and frame pacing implementation.
 #include "gpu.h"
+
+#include <presentation.h>
 
 #ifdef _DEBUG
 #include <dxgidebug.h>
 #endif
 
 #pragma comment(lib, "d3d12")
+#pragma comment(lib, "dcomp")
 #pragma comment(lib, "dxgi")
 #pragma comment(lib, "dxguid")
 
 Gpu::~Gpu()
 {
-    WaitForIdle();
-    ReleaseSwapChain();
+    ReleaseWindow();
     if (m_fenceEvent)
         CloseHandle(m_fenceEvent);
 }
 
 void Gpu::Init(HWND hwnd, const LUID* preferredAdapter, const SwapChainConfig& config)
 {
-    m_hwnd = hwnd;
-    m_config = config;
     CreateDevice(preferredAdapter);
+    ProbeCompositionSwapChains();
 
     D3D12_COMMAND_QUEUE_DESC queueDesc = {};
     queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -39,14 +40,15 @@ void Gpu::Init(HWND hwnd, const LUID* preferredAdapter, const SwapChainConfig& c
 
     D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    heapDesc.NumDescriptors = kMaxBackBuffers;
+    heapDesc.NumDescriptors = kMaxSwapChains * kMaxBackBuffers;
     Check(m_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_rtvHeap)), "CreateDescriptorHeap (RTV)");
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-    heapDesc.NumDescriptors = 1;
+    heapDesc.NumDescriptors = kMaxSwapChains;
     Check(m_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_dsvHeap)), "CreateDescriptorHeap (DSV)");
     m_rtvSize = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    m_dsvSize = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
 
-    CreateSwapChain();
+    AttachWindow(hwnd, config);
 }
 
 void Gpu::CreateDevice(const LUID* preferredAdapter)
@@ -81,16 +83,43 @@ void Gpu::CreateDevice(const LUID* preferredAdapter)
         m_tearingSupported = tearing == TRUE;
 }
 
-void Gpu::CreateSwapChain()
+void Gpu::ProbeCompositionSwapChains()
 {
+    const HMODULE module = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto create = module ? reinterpret_cast<decltype(&CreatePresentationFactory)>(GetProcAddress(module, "CreatePresentationFactory")) : nullptr;
+    if (!create)
+    {
+        m_compositionSupport.factoryResult = LastErrorHr();
+        return;
+    }
+    ComPtr<IPresentationFactory> factory;
+    m_compositionSupport.factoryResult = create(m_device.Get(), IID_PPV_ARGS(&factory));
+    if (FAILED(m_compositionSupport.factoryResult) || !factory)
+        return;
+    m_compositionSupport.supported = factory->IsPresentationSupported();
+    m_compositionSupport.independentFlip = factory->IsPresentationSupportedWithIndependentFlip();
+}
+
+void Gpu::CreateSwapChains()
+{
+    ++m_swapChainSet;
+    for (UINT i = 0; i < m_config.areas.size(); ++i)
+        CreateSwapChain(i);
+    if (m_config.composition)
+        CreateCompositionTree();
+}
+
+void Gpu::CreateSwapChain(UINT index)
+{
+    SwapChain& target = m_swapChains[index];
     DXGI_SWAP_CHAIN_DESC1 desc = {};
-    desc.Width = m_config.width;
-    desc.Height = m_config.height;
+    desc.Width = m_config.areas[index].width;
+    desc.Height = m_config.areas[index].height;
     desc.Format = kBackBufferFormat;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.BufferCount = m_config.bufferCount;
-    desc.Scaling = DXGI_SCALING_NONE;
+    desc.Scaling = m_config.composition ? DXGI_SCALING_STRETCH : DXGI_SCALING_NONE;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -98,26 +127,31 @@ void Gpu::CreateSwapChain()
         desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
     ComPtr<IDXGISwapChain1> swapChain;
-    Check(m_factory->CreateSwapChainForHwnd(m_queue.Get(), m_hwnd, &desc, nullptr, nullptr, &swapChain), "CreateSwapChainForHwnd");
-    Check(swapChain.As(&m_swapChain), "IDXGISwapChain3");
-    Check(m_factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES), "MakeWindowAssociation");
-    Check(m_swapChain->SetMaximumFrameLatency(m_config.maxFrameLatency), "SetMaximumFrameLatency");
-    m_latencyWaitable = m_swapChain->GetFrameLatencyWaitableObject();
+    if (m_config.composition)
+    {
+        Check(m_factory->CreateSwapChainForComposition(m_queue.Get(), &desc, nullptr, &swapChain), "CreateSwapChainForComposition");
+    }
+    else
+    {
+        Check(m_factory->CreateSwapChainForHwnd(m_queue.Get(), m_hwnd, &desc, nullptr, nullptr, &swapChain), "CreateSwapChainForHwnd");
+        Check(m_factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES), "MakeWindowAssociation");
+    }
+    Check(swapChain.As(&target.swapChain), "IDXGISwapChain3");
+    Check(target.swapChain->SetMaximumFrameLatency(m_config.maxFrameLatency), "SetMaximumFrameLatency");
+    target.latencyWaitable = target.swapChain->GetFrameLatencyWaitableObject();
 
     for (UINT i = 0; i < m_config.bufferCount; ++i)
     {
-        Check(m_swapChain->GetBuffer(i, IID_PPV_ARGS(&m_backBuffers[i])), "GetBuffer");
-        D3D12_CPU_DESCRIPTOR_HANDLE rtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
-        rtv.ptr += SIZE_T(i) * m_rtvSize;
-        m_device->CreateRenderTargetView(m_backBuffers[i].Get(), nullptr, rtv);
+        Check(target.swapChain->GetBuffer(i, IID_PPV_ARGS(&target.backBuffers[i])), "GetBuffer");
+        m_device->CreateRenderTargetView(target.backBuffers[i].Get(), nullptr, Rtv(index, i));
     }
 
     D3D12_HEAP_PROPERTIES heap = {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC depthDesc = {};
     depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    depthDesc.Width = m_config.width;
-    depthDesc.Height = m_config.height;
+    depthDesc.Width = desc.Width;
+    depthDesc.Height = desc.Height;
     depthDesc.DepthOrArraySize = 1;
     depthDesc.MipLevels = 1;
     depthDesc.Format = kDepthFormat;
@@ -126,21 +160,65 @@ void Gpu::CreateSwapChain()
     D3D12_CLEAR_VALUE clear = {};
     clear.Format = kDepthFormat;
     clear.DepthStencil.Depth = 1.0f;
-    Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &depthDesc, D3D12_RESOURCE_STATE_DEPTH_WRITE, &clear, IID_PPV_ARGS(&m_depth)), "Create depth buffer");
-    m_device->CreateDepthStencilView(m_depth.Get(), nullptr, m_dsvHeap->GetCPUDescriptorHandleForHeapStart());
+    Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &depthDesc, D3D12_RESOURCE_STATE_DEPTH_WRITE, &clear, IID_PPV_ARGS(&target.depth)), "Create depth buffer");
+    m_device->CreateDepthStencilView(target.depth.Get(), nullptr, Dsv(index));
 }
 
-void Gpu::ReleaseSwapChain()
+void Gpu::CreateCompositionTree()
 {
-    for (ComPtr<ID3D12Resource>& buffer : m_backBuffers)
-        buffer.Reset();
-    m_depth.Reset();
-    if (m_latencyWaitable)
-        CloseHandle(m_latencyWaitable);
-    m_latencyWaitable = nullptr;
-    m_swapChain.Reset();
-    for (PresentRecord& present : m_presents)
-        present = {};
+    // A window can have only one composition target, so this one is kept until the window goes.
+    if (!m_compositionRoot)
+    {
+        Check(DCompositionCreateDevice2(nullptr, IID_PPV_ARGS(&m_composition)), "DCompositionCreateDevice2");
+        Check(m_composition->CreateTargetForHwnd(m_hwnd, TRUE, &m_compositionTarget), "CreateTargetForHwnd");
+        Check(m_composition->CreateVisual(&m_compositionRoot), "CreateVisual");
+        Check(m_compositionTarget->SetRoot(m_compositionRoot.Get()), "SetRoot");
+    }
+    for (size_t i = 0; i < m_config.areas.size(); ++i)
+    {
+        ComPtr<IDCompositionVisual2> visual;
+        Check(m_composition->CreateVisual(&visual), "CreateVisual");
+        Check(visual->SetOffsetX(float(m_config.areas[i].x)), "SetOffsetX");
+        Check(visual->SetOffsetY(float(m_config.areas[i].y)), "SetOffsetY");
+        Check(visual->SetContent(m_swapChains[i].swapChain.Get()), "SetContent");
+        Check(m_compositionRoot->AddVisual(visual.Get(), TRUE, nullptr), "AddVisual");
+    }
+    Check(m_composition->Commit(), "DirectComposition Commit");
+}
+
+void Gpu::ReleaseSwapChains()
+{
+    if (m_compositionRoot)
+        m_compositionRoot->RemoveAllVisuals();
+    for (SwapChain& target : m_swapChains)
+    {
+        for (ComPtr<ID3D12Resource>& buffer : target.backBuffers)
+            buffer.Reset();
+        target.depth.Reset();
+        if (target.latencyWaitable)
+            CloseHandle(target.latencyWaitable);
+        target.latencyWaitable = nullptr;
+        target.swapChain.Reset();
+    }
+    for (FramePresents& presents : m_presents)
+        presents = {};
+    m_occluded = false;
+}
+
+void Gpu::ReleaseWindow()
+{
+    WaitForIdle();
+    ReleaseSwapChains();
+    m_compositionRoot.Reset();
+    m_compositionTarget.Reset();
+    m_composition.Reset();
+}
+
+void Gpu::AttachWindow(HWND hwnd, const SwapChainConfig& config)
+{
+    m_hwnd = hwnd;
+    m_config = config;
+    CreateSwapChains();
 }
 
 void Gpu::Configure(const SwapChainConfig& config)
@@ -149,15 +227,23 @@ void Gpu::Configure(const SwapChainConfig& config)
         return;
     // Recreating also resets the latency semaphore, which ResizeBuffers does not promise.
     WaitForIdle();
-    ReleaseSwapChain();
+    ReleaseSwapChains();
     m_config = config;
-    CreateSwapChain();
+    CreateSwapChains();
 }
 
 void Gpu::WaitForFrameLatency()
 {
     // Time out so that an occluded window cannot stall the message loop.
-    WaitForSingleObjectEx(m_latencyWaitable, 200, FALSE);
+    HANDLE waitables[kMaxSwapChains];
+    const DWORD count = DWORD(m_config.areas.size());
+    for (DWORD i = 0; i < count; ++i)
+        waitables[i] = m_swapChains[i].latencyWaitable;
+    if (WaitForMultipleObjects(count, waitables, TRUE, 200) != WAIT_TIMEOUT)
+        return;
+    // A wait-all that times out takes nothing, so take from the ready swapchains before they present again.
+    for (DWORD i = 0; i < count; ++i)
+        WaitForSingleObject(waitables[i], 0);
 }
 
 FrameTargets Gpu::BeginFrame()
@@ -167,50 +253,83 @@ FrameTargets Gpu::BeginFrame()
     Check(m_allocators[m_slot]->Reset(), "Reset command allocator");
     Check(m_cmd->Reset(m_allocators[m_slot].Get(), nullptr), "Reset command list");
 
-    const UINT index = m_swapChain->GetCurrentBackBufferIndex();
-    D3D12_RESOURCE_BARRIER barrier = {};
-    barrier.Transition.pResource = m_backBuffers[index].Get();
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    m_cmd->ResourceBarrier(1, &barrier);
+    TransitionBackBuffers(D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
-    FrameTargets targets;
-    targets.cmd = m_cmd.Get();
-    targets.rtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    targets.rtv.ptr += SIZE_T(index) * m_rtvSize;
-    targets.dsv = m_dsvHeap->GetCPUDescriptorHandleForHeapStart();
-    targets.slot = m_slot;
-    m_cmd->OMSetRenderTargets(1, &targets.rtv, FALSE, &targets.dsv);
-    return targets;
+    FrameTargets frame;
+    frame.cmd = m_cmd.Get();
+    frame.slot = m_slot;
+    for (UINT i = 0; i < m_config.areas.size(); ++i)
+    {
+        const SwapChainArea& area = m_config.areas[i];
+        const RECT rect = { area.x, area.y, area.x + LONG(area.width), area.y + LONG(area.height) };
+        frame.targets.push_back({ rect, Rtv(i, m_swapChains[i].swapChain->GetCurrentBackBufferIndex()), Dsv(i) });
+    }
+    return frame;
 }
 
-void Gpu::EndFrame(UINT syncInterval, bool allowTearing, uint64_t frameNumber)
+void Gpu::TransitionBackBuffers(D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
 {
-    D3D12_RESOURCE_BARRIER barrier = {};
-    barrier.Transition.pResource = m_backBuffers[m_swapChain->GetCurrentBackBufferIndex()].Get();
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-    m_cmd->ResourceBarrier(1, &barrier);
+    D3D12_RESOURCE_BARRIER barriers[kMaxSwapChains] = {};
+    const UINT count = UINT(m_config.areas.size());
+    for (UINT i = 0; i < count; ++i)
+    {
+        const SwapChain& target = m_swapChains[i];
+        barriers[i].Transition.pResource = target.backBuffers[target.swapChain->GetCurrentBackBufferIndex()].Get();
+        barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barriers[i].Transition.StateBefore = before;
+        barriers[i].Transition.StateAfter = after;
+    }
+    m_cmd->ResourceBarrier(count, barriers);
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE Gpu::Rtv(UINT swapChain, UINT buffer) const
+{
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    rtv.ptr += SIZE_T(swapChain * kMaxBackBuffers + buffer) * m_rtvSize;
+    return rtv;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE Gpu::Dsv(UINT swapChain) const
+{
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv = m_dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    dsv.ptr += SIZE_T(swapChain) * m_dsvSize;
+    return dsv;
+}
+
+void Gpu::Submit()
+{
+    TransitionBackBuffers(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     Check(m_cmd->Close(), "Close command list");
 
     ID3D12CommandList* lists[] = { m_cmd.Get() };
     m_queue->ExecuteCommandLists(1, lists);
+}
 
+void Gpu::Present(UINT syncInterval, bool allowTearing, uint64_t frameNumber)
+{
     const bool tear = allowTearing && m_tearingSupported && syncInterval == 0;
-    LARGE_INTEGER presentTime;
-    QueryPerformanceCounter(&presentTime);
-    const HRESULT hr = m_swapChain->Present(syncInterval, tear ? DXGI_PRESENT_ALLOW_TEARING : 0);
-    Check(hr, "Present");
-    m_occluded = hr == DXGI_STATUS_OCCLUDED;
-
-    UINT presentCount = 0;
-    if (SUCCEEDED(m_swapChain->GetLastPresentCount(&presentCount)))
+    const UINT count = UINT(m_config.areas.size());
+    FramePresents frame = { frameNumber, m_swapChainSet, count };
+    HRESULT results[kMaxSwapChains];
+    // Keep slow work out of this loop, so that the presents stay close together.
+    for (UINT i = 0; i < count; ++i)
     {
-        m_lastPresent = { presentCount, frameNumber, presentTime.QuadPart };
-        m_presents[presentCount % kPresentRecords] = m_lastPresent;
+        frame.presents[i].start = QpcNow();
+        results[i] = m_swapChains[i].swapChain->Present(syncInterval, tear ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        frame.presents[i].end = QpcNow();
     }
+
+    m_occluded = true;
+    for (UINT i = 0; i < count; ++i)
+    {
+        Check(results[i], "Present");
+        m_occluded &= results[i] == DXGI_STATUS_OCCLUDED;
+        UINT presentCount = 0;
+        if (SUCCEEDED(m_swapChains[i].swapChain->GetLastPresentCount(&presentCount)))
+            frame.presents[i].presentCount = presentCount;
+    }
+    m_lastPresents = frame;
+    m_presents[frame.presents[count / 2].presentCount % kPresentRecords] = frame;
 
     Check(m_queue->Signal(m_fence.Get(), ++m_fenceValue), "Signal fence");
     m_slotFence[m_slot] = m_fenceValue;
@@ -218,16 +337,20 @@ void Gpu::EndFrame(UINT syncInterval, bool allowTearing, uint64_t frameNumber)
 
 bool Gpu::IsVisibleAgain()
 {
-    const HRESULT hr = m_swapChain->Present(0, DXGI_PRESENT_TEST);
-    Check(hr, "Present (test)");
-    m_occluded = hr == DXGI_STATUS_OCCLUDED;
+    m_occluded = true;
+    for (size_t i = 0; i < m_config.areas.size(); ++i)
+    {
+        const HRESULT hr = m_swapChains[i].swapChain->Present(0, DXGI_PRESENT_TEST);
+        Check(hr, "Present (test)");
+        m_occluded &= hr == DXGI_STATUS_OCCLUDED;
+    }
     return !m_occluded;
 }
 
-const PresentRecord* Gpu::FindPresent(UINT presentCount) const
+const FramePresents* Gpu::FindPresents(UINT presentCount) const
 {
-    const PresentRecord& present = m_presents[presentCount % kPresentRecords];
-    return present.qpc && present.presentCount == presentCount ? &present : nullptr;
+    const FramePresents& frame = m_presents[presentCount % kPresentRecords];
+    return presentCount && frame.presents[frame.count / 2].presentCount == presentCount ? &frame : nullptr;
 }
 
 void Gpu::WaitForFence(UINT64 value)

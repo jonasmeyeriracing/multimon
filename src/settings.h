@@ -7,18 +7,35 @@ enum class LineMotion
     FixedStep,
 };
 
+enum class PresentMode
+{
+    OneSwapChain,
+    ThreeSwapChains,
+};
+
+enum class PresentTiming
+{
+    RightAway,
+    AfterGpu,
+    AfterGpuClearOfVsync,
+};
+
 struct Settings
 {
     // Displays
     bool trackDisplays = true;
 
     // Present
+    PresentMode presentMode = PresentMode::OneSwapChain;
     int syncInterval = 1;
     bool allowTearing = false;
     int bufferCount = 3;
     int maxFrameLatency = 1;
     bool limitFps = false;
     float targetFps = 144.0f;
+    PresentTiming presentTiming = PresentTiming::RightAway;
+    float vsyncGuardMs = 1.0f;
+    bool markFullscreen = false;
 
     // Views
     float horizontalFovDegrees = 50.0f;

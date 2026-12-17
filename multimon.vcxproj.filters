@@ -36,6 +36,9 @@
     <ClCompile Include="src\ui.cpp">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="src\vsync_clock.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="third_party\imgui\imgui.cpp">
       <Filter>third_party\imgui</Filter>
     </ClCompile>
@@ -79,6 +82,9 @@
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="src\ui.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="src\vsync_clock.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="third_party\imgui\imconfig.h">
