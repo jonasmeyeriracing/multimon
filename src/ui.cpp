@@ -1,0 +1,232 @@
+// ImGui backend glue and all debug window contents.
+#include "ui.h"
+
+#include <algorithm>
+#include <math.h>
+
+#include "imgui.h"
+#include "imgui_impl_dx12.h"
+#include "imgui_impl_win32.h"
+
+namespace
+{
+    const ImVec4 kWarningColour = { 1.0f, 0.45f, 0.25f, 1.0f };
+
+    void Warning(const char* text)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, kWarningColour);
+        ImGui::TextWrapped("WARNING: %s", text);
+        ImGui::PopStyleColor();
+    }
+
+    void PresentStatistics(IDXGISwapChain3* swapChain)
+    {
+        UINT lastPresent = 0;
+        swapChain->GetLastPresentCount(&lastPresent);
+
+        DXGI_FRAME_STATISTICS stats = {};
+        const HRESULT hr = swapChain->GetFrameStatistics(&stats);
+        if (hr == DXGI_ERROR_FRAME_STATISTICS_DISJOINT)
+        {
+            ImGui::TextUnformatted("Present stats: disjoint (counters were reset)");
+        }
+        else if (FAILED(hr))
+        {
+            ImGui::Text("Present stats: not available (0x%08X)", unsigned(hr));
+        }
+        else
+        {
+            ImGui::Text("Presents: %u submitted, %u displayed, %d queued", lastPresent, stats.PresentCount, int(lastPresent - stats.PresentCount));
+            ImGui::Text("Displayed at refresh %u, latest refresh %u", stats.PresentRefreshCount, stats.SyncRefreshCount);
+            ImGui::Text("Latest refresh QPC: %lld", stats.SyncQPCTime.QuadPart);
+        }
+    }
+}
+
+Ui::~Ui()
+{
+    if (!m_initialised)
+        return;
+    ImGui_ImplDX12_Shutdown();
+    ImGui_ImplWin32_Shutdown();
+    ImGui::DestroyContext();
+}
+
+void Ui::Init(HWND hwnd, const Gpu& gpu)
+{
+    const UINT srvCount = 64;
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heapDesc.NumDescriptors = srvCount;
+    heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    Check(gpu.Device()->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_srvHeap)), "CreateDescriptorHeap (ImGui)");
+    m_srvSize = gpu.Device()->GetDescriptorHandleIncrementSize(heapDesc.Type);
+    for (UINT i = 0; i < srvCount; ++i)
+        m_freeSrvs.push_back(srvCount - 1 - i);
+
+    ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().Fonts->AddFontDefaultVector();
+    ImGui_ImplWin32_Init(hwnd);
+
+    ImGui_ImplDX12_InitInfo info;
+    info.Device = gpu.Device();
+    info.CommandQueue = gpu.Queue();
+    info.NumFramesInFlight = kFrameSlots;
+    info.RTVFormat = kBackBufferFormat;
+    info.DSVFormat = kDepthFormat;
+    info.UserData = this;
+    info.SrvDescriptorHeap = m_srvHeap.Get();
+    info.SrvDescriptorAllocFn = [](ImGui_ImplDX12_InitInfo* init, D3D12_CPU_DESCRIPTOR_HANDLE* cpu, D3D12_GPU_DESCRIPTOR_HANDLE* gpuHandle)
+    {
+        Ui& ui = *static_cast<Ui*>(init->UserData);
+        if (ui.m_freeSrvs.empty())
+            throw HrError{ E_OUTOFMEMORY, "ImGui descriptor heap is full" };
+        const UINT index = ui.m_freeSrvs.back();
+        ui.m_freeSrvs.pop_back();
+        cpu->ptr = ui.m_srvHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(index) * ui.m_srvSize;
+        gpuHandle->ptr = ui.m_srvHeap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(index) * ui.m_srvSize;
+    };
+    info.SrvDescriptorFreeFn = [](ImGui_ImplDX12_InitInfo* init, D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12_GPU_DESCRIPTOR_HANDLE)
+    {
+        Ui& ui = *static_cast<Ui*>(init->UserData);
+        ui.m_freeSrvs.push_back(UINT((cpu.ptr - ui.m_srvHeap->GetCPUDescriptorHandleForHeapStart().ptr) / ui.m_srvSize));
+    };
+    ImGui_ImplDX12_Init(&info);
+    m_initialised = true;
+}
+
+void Ui::SetLayout(const MonitorLayout& layout)
+{
+    m_scale = ImGui_ImplWin32_GetDpiScaleForMonitor(layout.CentreMonitor().handle);
+    ImGuiStyle style;
+    ImGui::StyleColorsDark(&style);
+    style.ScaleAllSizes(m_scale);
+    style.FontScaleDpi = m_scale;
+    ImGui::GetStyle() = style;
+    m_placeWindow = true;
+}
+
+void Ui::Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings)
+{
+    ImGui_ImplDX12_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+
+    if (settings.showUi)
+    {
+        if (m_placeWindow)
+        {
+            const RECT& view = layout.viewRects[1];
+            const float margin = 24.0f * m_scale;
+            const float maxWidth = float(view.right - view.left) - 2.0f * margin;
+            const float maxHeight = float(view.bottom - view.top) - 2.0f * margin;
+            ImGui::SetNextWindowPos({ float(view.left) + margin, float(view.top) + margin });
+            ImGui::SetNextWindowSize({ std::min(480.0f * m_scale, maxWidth), std::min(1020.0f * m_scale, maxHeight) });
+            m_placeWindow = false;
+        }
+        if (ImGui::Begin("multimon (F1 hides, Esc exits)", nullptr, ImGuiWindowFlags_NoCollapse))
+        {
+            ImGui::PushItemWidth(ImGui::GetFontSize() * 15.0f);
+            if (layout.splitSingleMonitor)
+                Warning("Fewer than 3 side-by-side monitors found. Showing 3 views on the primary monitor instead.");
+            PresentSection(settings, gpu);
+            ViewsSection(settings);
+            SceneSection(settings);
+            SyncLineSection(settings, layout);
+            InfoSection(layout, gpu, timings);
+            ImGui::PopItemWidth();
+        }
+        ImGui::End();
+    }
+    ImGui::Render();
+}
+
+void Ui::Render(ID3D12GraphicsCommandList* cmd)
+{
+    ID3D12DescriptorHeap* heaps[] = { m_srvHeap.Get() };
+    cmd->SetDescriptorHeaps(1, heaps);
+    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cmd);
+}
+
+void Ui::PresentSection(Settings& settings, const Gpu& gpu)
+{
+    if (!ImGui::CollapsingHeader("Present", ImGuiTreeNodeFlags_DefaultOpen))
+        return;
+    ImGui::SliderInt("Sync interval", &settings.syncInterval, 0, 4, "%d", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::BeginDisabled(!gpu.TearingSupported() || settings.syncInterval != 0);
+    ImGui::Checkbox("Allow tearing (interval 0 only)", &settings.allowTearing);
+    ImGui::EndDisabled();
+    if (!gpu.TearingSupported())
+        ImGui::TextDisabled("Tearing is not supported on this system");
+    ImGui::SliderInt("Buffer count", &settings.bufferCount, 2, 4, "%d", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SliderInt("Max frame latency", &settings.maxFrameLatency, 1, 3, "%d", ImGuiSliderFlags_AlwaysClamp);
+}
+
+void Ui::ViewsSection(Settings& settings)
+{
+    if (!ImGui::CollapsingHeader("Views", ImGuiTreeNodeFlags_DefaultOpen))
+        return;
+    ImGui::SliderFloat("Horizontal FOV per view", &settings.horizontalFovDegrees, 10.0f, 120.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::Checkbox("Lock yaw to FOV", &settings.lockYawToFov);
+    if (settings.lockYawToFov)
+        settings.sideYawDegrees = settings.horizontalFovDegrees;
+    ImGui::BeginDisabled(settings.lockYawToFov);
+    ImGui::SliderFloat("Side yaw", &settings.sideYawDegrees, 0.0f, 120.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::EndDisabled();
+}
+
+void Ui::SceneSection(Settings& settings)
+{
+    if (!ImGui::CollapsingHeader("Scene", ImGuiTreeNodeFlags_DefaultOpen))
+        return;
+    ImGui::Checkbox("Pause animation", &settings.pauseAnimation);
+    ImGui::SliderFloat("Animation speed", &settings.animationSpeed, 0.0f, 5.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SliderInt("Sphere count", &settings.sphereCount, 1, 1000, "%d", ImGuiSliderFlags_AlwaysClamp);
+}
+
+void Ui::SyncLineSection(Settings& settings, const MonitorLayout& layout)
+{
+    if (!ImGui::CollapsingHeader("Sync line", ImGuiTreeNodeFlags_DefaultOpen))
+        return;
+    ImGui::Checkbox("Show sync line (L)", &settings.showSyncLine);
+    ImGui::Checkbox("Black background", &settings.blackBackground);
+    ImGui::SliderInt("Thickness", &settings.lineThickness, 2, 1000, "%d px", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SliderFloat("Speed", &settings.lineSpeed, 50.0f, 20000.0f, "%.0f px/s", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+    ImGui::ColorEdit3("Colour", settings.lineColour);
+    ImGui::Text("1 px of offset = %.3f ms", 1000.0 / settings.lineSpeed);
+    const double refreshHz = layout.CentreMonitor().RefreshHz();
+    if (refreshHz > 0.0)
+        ImGui::Text("1 refresh (%.3f ms) = %.2f px of movement", 1000.0 / refreshHz, settings.lineSpeed / refreshHz);
+}
+
+void Ui::InfoSection(const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings)
+{
+    if (!ImGui::CollapsingHeader("Info", ImGuiTreeNodeFlags_DefaultOpen))
+        return;
+
+    bool sameAdapter = true, sameRefresh = true;
+    for (const MonitorInfo& monitor : layout.monitors)
+    {
+        sameAdapter &= monitor.hasAdapter && SameLuid(monitor.adapterLuid, gpu.AdapterLuid());
+        sameRefresh &= fabs(monitor.RefreshHz() - layout.monitors[0].RefreshHz()) < 0.0005;
+    }
+    if (!sameAdapter)
+        Warning("Not every monitor is connected to the GPU that renders, so frames are copied between GPUs.");
+    if (!sameRefresh)
+        Warning("The monitors run at different refresh rates, so their scanout drifts apart.");
+
+    ImGui::Text("%.1f FPS, %.3f ms CPU per frame (excluding waits)", timings.fps, timings.cpuMs);
+    PresentStatistics(gpu.SwapChain());
+    const RECT& window = layout.windowRect;
+    ImGui::Text("Window: %ld x %ld at (%ld, %ld)", window.right - window.left, window.bottom - window.top, window.left, window.top);
+    ImGui::Text("Rendering on: %s", gpu.AdapterName().c_str());
+    for (const MonitorInfo& monitor : layout.monitors)
+    {
+        ImGui::Separator();
+        ImGui::Text("%s%s", monitor.name.c_str(), monitor.primary ? ", primary" : "");
+        ImGui::Text("(%ld, %ld) to (%ld, %ld)", monitor.rect.left, monitor.rect.top, monitor.rect.right, monitor.rect.bottom);
+        ImGui::Text("%.4f Hz (%u/%u)", monitor.RefreshHz(), monitor.refresh.Numerator, monitor.refresh.Denominator);
+        ImGui::Text("On: %s", monitor.hasAdapter ? monitor.adapterName.c_str() : "unknown GPU");
+    }
+}
