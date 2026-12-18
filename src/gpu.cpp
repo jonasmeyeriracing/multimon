@@ -1,6 +1,7 @@
 // D3D12 device, swapchains and frame pacing implementation.
 #include "gpu.h"
 
+#include <math.h>
 #include <presentation.h>
 
 #ifdef _DEBUG
@@ -27,6 +28,7 @@ void Gpu::Init(HWND hwnd, const LUID* preferredAdapter, const SwapChainConfig& c
     D3D12_COMMAND_QUEUE_DESC queueDesc = {};
     queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     Check(m_device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&m_queue)), "CreateCommandQueue");
+    CreateTimestamps();
 
     for (ComPtr<ID3D12CommandAllocator>& allocator : m_allocators)
         Check(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "CreateCommandAllocator");
@@ -81,6 +83,29 @@ void Gpu::CreateDevice(const LUID* preferredAdapter)
     BOOL tearing = FALSE;
     if (SUCCEEDED(m_factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing))))
         m_tearingSupported = tearing == TRUE;
+}
+
+void Gpu::CreateTimestamps()
+{
+    // Optional: without them the GPU's finishing times are simply unknown.
+    if (FAILED(m_queue->GetTimestampFrequency(&m_timestampFrequency)) || !m_timestampFrequency)
+        return;
+    D3D12_QUERY_HEAP_DESC heapDesc = {};
+    heapDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    heapDesc.Count = kFrameSlots;
+    Check(m_device->CreateQueryHeap(&heapDesc, IID_PPV_ARGS(&m_timestampHeap)), "CreateQueryHeap");
+
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = kFrameSlots * sizeof(UINT64);
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&m_timestampReadback)), "Create timestamp readback buffer");
 }
 
 void Gpu::ProbeCompositionSwapChains()
@@ -251,6 +276,7 @@ FrameTargets Gpu::BeginFrame()
 {
     m_slot = (m_slot + 1) % kFrameSlots;
     WaitForFence(m_slotFence[m_slot]);
+    ReadGpuTime(m_slot);
     Check(m_allocators[m_slot]->Reset(), "Reset command allocator");
     Check(m_cmd->Reset(m_allocators[m_slot].Get(), nullptr), "Reset command list");
 
@@ -300,9 +326,16 @@ D3D12_CPU_DESCRIPTOR_HANDLE Gpu::Dsv(UINT swapChain) const
 void Gpu::Submit()
 {
     TransitionBackBuffers(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+    // After the barrier, so that the timestamp follows the last write to the back buffers.
+    if (m_timestampHeap)
+    {
+        m_cmd->EndQuery(m_timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, m_slot);
+        m_cmd->ResolveQueryData(m_timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, m_slot, 1, m_timestampReadback.Get(), m_slot * sizeof(UINT64));
+    }
     Check(m_cmd->Close(), "Close command list");
 
     ID3D12CommandList* lists[] = { m_cmd.Get() };
+    m_slotTimes[m_slot] = { 0, QpcNow() };
     m_queue->ExecuteCommandLists(1, lists);
 }
 
@@ -310,7 +343,7 @@ void Gpu::Present(UINT syncInterval, bool allowTearing, uint64_t frameNumber)
 {
     const bool tear = allowTearing && m_tearingSupported && syncInterval == 0;
     const UINT count = UINT(m_config.areas.size());
-    FramePresents frame = { frameNumber, m_swapChainSet, count };
+    FramePresents frame = { frameNumber, m_swapChainSet, count, syncInterval };
     HRESULT results[kMaxSwapChains];
     // Keep slow work out of this loop, so that the presents stay close together.
     for (UINT i = 0; i < count; ++i)
@@ -335,6 +368,9 @@ void Gpu::Present(UINT syncInterval, bool allowTearing, uint64_t frameNumber)
 
     Check(m_queue->Signal(m_fence.Get(), ++m_fenceValue), "Signal fence");
     m_slotFence[m_slot] = m_fenceValue;
+    m_slotTimes[m_slot].frameNumber = frameNumber;
+    m_slotTimed[m_slot] = m_timestampHeap != nullptr;
+    ReadFinishedGpuTimes();
 }
 
 bool Gpu::IsVisibleAgain()
@@ -355,6 +391,47 @@ const FramePresents* Gpu::FindPresents(UINT swapChain, UINT presentCount) const
         return nullptr;
     const FramePresents& frame = m_presents[swapChain][presentCount % kPresentRecords];
     return swapChain < frame.count && frame.presents[swapChain].presentCount == presentCount ? &frame : nullptr;
+}
+
+const GpuFrameTime* Gpu::FindGpuTime(uint64_t frameNumber) const
+{
+    const GpuFrameTime& time = m_gpuTimes[frameNumber % kPresentRecords];
+    return time.frameNumber == frameNumber && time.done ? &time : nullptr;
+}
+
+void Gpu::ReadGpuTime(UINT slot)
+{
+    if (!m_slotTimed[slot] || m_fence->GetCompletedValue() < m_slotFence[slot])
+        return;
+    m_slotTimed[slot] = false;
+
+    // Recalibrated once a second, in case the two clocks drift apart.
+    const LONGLONG now = QpcNow();
+    if (!m_calibratedAt || now - m_calibratedAt >= QpcFrequency())
+    {
+        if (FAILED(m_queue->GetClockCalibration(&m_calibrationGpu, &m_calibrationQpc)))
+            return;
+        m_calibratedAt = now;
+    }
+
+    const D3D12_RANGE read = { slot * sizeof(UINT64), (slot + 1) * sizeof(UINT64) };
+    void* data = nullptr;
+    if (FAILED(m_timestampReadback->Map(0, &read, &data)))
+        return;
+    const UINT64 timestamp = static_cast<const UINT64*>(data)[slot];
+    const D3D12_RANGE written = {};
+    m_timestampReadback->Unmap(0, &written);
+
+    GpuFrameTime time = m_slotTimes[slot];
+    const double ticks = double(INT64(timestamp - m_calibrationGpu)) * double(QpcFrequency()) / double(m_timestampFrequency);
+    time.done = LONGLONG(m_calibrationQpc) + llround(ticks);
+    m_gpuTimes[time.frameNumber % kPresentRecords] = time;
+}
+
+void Gpu::ReadFinishedGpuTimes()
+{
+    for (UINT slot = 0; slot < kFrameSlots; ++slot)
+        ReadGpuTime(slot);
 }
 
 void Gpu::WaitForFence(UINT64 value)

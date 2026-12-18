@@ -158,10 +158,21 @@ The second table, "DXGI (no special rights)", shows what a program can learn wit
 | Column | Meaning |
 | --- | --- |
 | Mode | The presentation mode from `IDXGISwapChainMedia`. D3D12 swapchains do not offer that interface (`E_NOINTERFACE`, checked with window and composition swapchains on Windows build 26300; D3D11 swapchains do), so it always shows "n/a" here. |
+| Inferred | Independent flip or DWM composition, guessed from timing. See below. |
 | Latency | From the frame's first `Present()` to the vertical sync at which DXGI says the frame was shown. A frame only counts if DXGI still reports it at that same vertical sync. |
 | vs centre | The same as in the ETW table, for frames that DXGI timed on both swapchains. |
 | Frame | The frame number that each swapchain showed last. |
 | Sampled | The share of presented frames that DXGI timed. |
+
+"Inferred" is not reported by Windows. Each frame gets a GPU timestamp at the end of its command list, converted to the CPU clock with `GetClockCalibration()`. With independent flip, a frame is shown at the first vertical sync after the GPU has finished it and `Present()` was called. DWM composes at a vertical sync and shows the result one refresh later, so a composed frame comes at least one refresh after that. The cell shows the average number of extra refreshes per frame. If at least 90% of a second's frames had none, it says "Independent flip"; if at least 90% had one or more, "Composed"; otherwise "Mixed". At sync interval 2 or more, a frame is also held until that many refreshes after the previous one, which is taken into account. A row with "no vsync" shows "Tearing, so independent flip", because DWM never tears.
+
+Its limits:
+
+- It has not yet been checked against the ETW table.
+- With one swapchain it only sees the monitor that DXGI times. On the test PC that was the one with independent flip, so it cannot detect the two composed monitors in that mode.
+- Frames that DWM puts on an overlay plane may look like independent flip.
+- With "Max frame latency" above 1, frames can wait in a queue for a refresh or more, which looks like composition.
+- It needs DXGI's display times, so it has no data when DXGI times none of a swapchain's frames.
 
 "DXGI, all three within half a refresh" works like the ETW line, for frames that DXGI timed on all three swapchains, and says how many frames that was.
 
@@ -169,7 +180,7 @@ When frames do not wait for vertical sync, DXGI's sync time stops moving, so fra
 
 What DXGI cannot show, compared with ETW:
 
-- Flip modes, so it cannot tell independent flip from DWM composition, nor see tearing.
+- Flip modes. The Inferred column only guesses them from timing.
 - With one swapchain, only one monitor. On the test PC it was always the left monitor, the one with independent flip, so the two composed monitors, which showed each frame 7-26 ms later in these runs, do not show at all.
 - Covered monitors. DXGI keeps reporting a covered swapchain's frames. In one run where other windows covered the centre and right monitors, the centre row dropped to 16% sampled at 15.6 ms and the right row looked normal.
 - Anything when frames do not wait for vertical sync.

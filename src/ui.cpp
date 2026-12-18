@@ -55,6 +55,18 @@ namespace
         }
     }
 
+    const char* InferredFlipName(InferredFlip mode)
+    {
+        switch (mode)
+        {
+        case InferredFlip::IndependentFlip: return "Independent flip";
+        case InferredFlip::Composed: return "Composed";
+        case InferredFlip::Tearing: return "Tearing, so independent flip";
+        case InferredFlip::Mixed: return "Mixed";
+        default: return "No data";
+        }
+    }
+
     void TrackerProblem(const TrackerStatus& status)
     {
         if (status.error == ERROR_ACCESS_DENIED)
@@ -360,6 +372,12 @@ void Ui::DxgiTable(const Gpu& gpu, const DxgiReadout& dxgi)
         "From each swapchain's own frame statistics, read once per frame. Works without ETW.\n"
         "Averages over one second, like the ETW table.\n"
         "Mode: the presentation mode from IDXGISwapChainMedia, which D3D12 swapchains do not offer.\n"
+        "Inferred: guessed from timing, not reported by Windows. A frame shown at the first vsync after the GPU finished it\n"
+        "and Present() was called counts as independent flip; a refresh or more later counts as composed by DWM.\n"
+        "\"extra\" is the average number of refreshes later. 90% of frames must agree, otherwise it says Mixed.\n"
+        "Frames that skip vsync are tearing, which DWM never does. Max frame latency above 1 lets frames queue, which looks composed.\n"
+        "With one swapchain it only sees the monitor that DXGI times, the independently flipped one on the test PC,\n"
+        "so it cannot detect the composed monitors in that mode. Frames that DWM puts on an overlay plane may look like independent flip.\n"
         "Latency: from the frame's first Present() call to the vertical sync at which DXGI says it was shown.\n"
         "A frame is only timed if DXGI still reports it at that same vertical sync.\n"
         "Without vertical sync, DXGI's times are stale, so there are none.\n"
@@ -367,16 +385,17 @@ void Ui::DxgiTable(const Gpu& gpu, const DxgiReadout& dxgi)
         "Frame: the frame number that each swapchain showed last, at one moment.\n"
         "Sampled: the share of presented frames that were timed.\n"
         "With one swapchain, DXGI does not say which monitor it timed; on the test PC it was the one with independent flip.\n"
-        "It cannot see flip modes, DWM composition or covered monitors.");
+        "It cannot see flip modes directly, nor covered monitors.");
 
     const DxgiStatus status = dxgi.Status();
     const UINT count = gpu.SwapChainCount();
     bool skipsVsync = false;
     HRESULT modeResult = S_OK;
-    if (ImGui::BeginTable("dxgi", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit))
+    if (ImGui::BeginTable("dxgi", 7, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit))
     {
         ImGui::TableSetupColumn("Swapchain");
         ImGui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Inferred", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Latency (ms)");
         ImGui::TableSetupColumn("vs centre");
         ImGui::TableSetupColumn("Frame");
@@ -393,6 +412,11 @@ void Ui::DxgiTable(const Gpu& gpu, const DxgiReadout& dxgi)
             ImGui::TextUnformatted(count == _countof(names) ? names[i] : "Whole window");
             ImGui::TableNextColumn();
             ImGui::TextWrapped("%s", info.mode == DxgiMode::Failed ? "n/a" : DxgiModeName(info.mode));
+            ImGui::TableNextColumn();
+            if (info.inferred == InferredFlip::NoData || info.inferred == InferredFlip::Tearing)
+                ImGui::TextWrapped("%s", InferredFlipName(info.inferred));
+            else
+                ImGui::TextWrapped("%s\n%.2f extra", InferredFlipName(info.inferred), info.extraRefreshes);
             ImGui::TableNextColumn();
             if (info.skipsVsync)
                 ImGui::TextUnformatted("no vsync");

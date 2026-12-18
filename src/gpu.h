@@ -59,7 +59,15 @@ struct FramePresents
     uint64_t frameNumber = 0;
     UINT swapChainSet = 0;
     UINT count = 0;
+    UINT syncInterval = 0;
     PresentRecord presents[kMaxSwapChains];
+};
+
+// QPC times at which a frame's command list was submitted and the GPU finished drawing it.
+struct GpuFrameTime
+{
+    uint64_t frameNumber = 0;
+    LONGLONG submitted = 0, done = 0;
 };
 
 // What the newer Composition Swapchain API reports for our device.
@@ -98,6 +106,9 @@ public:
     // Looks up one swapchain's count; null if it is too old or from an earlier swapchain.
     const FramePresents* FindPresents(UINT swapChain, UINT presentCount) const;
 
+    // Null until the GPU has finished the frame and its timestamp has been read.
+    const GpuFrameTime* FindGpuTime(uint64_t frameNumber) const;
+
     ID3D12Device* Device() const { return m_device.Get(); }
     ID3D12CommandQueue* Queue() const { return m_queue.Get(); }
     UINT SwapChainCount() const { return UINT(m_config.areas.size()); }
@@ -119,6 +130,7 @@ private:
     };
 
     void CreateDevice(const LUID* preferredAdapter);
+    void CreateTimestamps();
     void ProbeCompositionSwapChains();
     void CreateSwapChains();
     void CreateSwapChain(UINT index);
@@ -128,6 +140,8 @@ private:
     D3D12_CPU_DESCRIPTOR_HANDLE Rtv(UINT swapChain, UINT buffer) const;
     D3D12_CPU_DESCRIPTOR_HANDLE Dsv(UINT swapChain) const;
     void WaitForFence(UINT64 value);
+    void ReadGpuTime(UINT slot);
+    void ReadFinishedGpuTimes();
 
     HWND m_hwnd = nullptr;
     SwapChainConfig m_config;
@@ -148,6 +162,16 @@ private:
     HANDLE m_fenceEvent = nullptr;
     UINT64 m_fenceValue = 0;
     UINT64 m_slotFence[kFrameSlots] = {};
+
+    // One end-of-frame timestamp per slot, converted to QPC with a clock calibration.
+    ComPtr<ID3D12QueryHeap> m_timestampHeap;
+    ComPtr<ID3D12Resource> m_timestampReadback;
+    UINT64 m_timestampFrequency = 0;
+    UINT64 m_calibrationGpu = 0, m_calibrationQpc = 0;
+    LONGLONG m_calibratedAt = 0;
+    bool m_slotTimed[kFrameSlots] = {};
+    GpuFrameTime m_slotTimes[kFrameSlots];
+    GpuFrameTime m_gpuTimes[kPresentRecords];
 
     SwapChain m_swapChains[kMaxSwapChains];
     UINT m_swapChainSet = 0;

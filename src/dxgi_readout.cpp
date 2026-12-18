@@ -2,6 +2,7 @@
 #include "dxgi_readout.h"
 
 #include <algorithm>
+#include <math.h>
 
 namespace
 {
@@ -10,6 +11,16 @@ namespace
 
     // More frames dated before their own Present() than this share means that frames do not wait for vertical sync.
     const double kMaxEarlyShare = 0.1;
+
+    // The share of frames that must agree before the inferred flip mode is named.
+    const double kInferredShare = 0.9;
+
+    // QPC ticks per refresh, or zero if the rate is unknown.
+    double RefreshPeriod(const MonitorInfo& monitor)
+    {
+        const double refreshHz = monitor.RefreshHz();
+        return refreshHz > 0.0 ? double(QpcFrequency()) / refreshHz : 0.0;
+    }
 
     double ToMs(LONGLONG ticks)
     {
@@ -22,6 +33,10 @@ void DxgiReadout::SetLayout(const MonitorLayout& layout)
 {
     const double refreshHz = layout.CentreMonitor().RefreshHz();
     m_halfRefreshMs = refreshHz > 0.0 ? 500.0 / refreshHz : 0.0;
+    m_periods.clear();
+    for (const MonitorInfo& monitor : layout.monitors)
+        m_periods.push_back(RefreshPeriod(monitor));
+    m_centrePeriod = RefreshPeriod(layout.CentreMonitor());
     m_together = m_finishedTogether = {};
 }
 
@@ -29,6 +44,7 @@ void DxgiReadout::SwapChain::ResetCounts()
 {
     std::fill(std::begin(modes), std::end(modes), 0);
     modeFailures = presented = samples = early = sharedFrames = 0;
+    inferred = independent = extraSum = 0;
     sum = offsetSum = 0.0;
 }
 
@@ -68,7 +84,10 @@ void DxgiReadout::Sample(const Gpu& gpu)
         swapChain.frameNumber = frame->frameNumber;
         // The sync time belongs to the frame only if its refresh is also the latest one.
         if (stats.PresentRefreshCount == stats.SyncRefreshCount)
+        {
             CountFrame(i, *frame, stats.SyncQPCTime.QuadPart);
+            InferFlip(i, *frame, stats.PresentCount, stats.SyncQPCTime.QuadPart, gpu.FindGpuTime(frame->frameNumber));
+        }
     }
 
     const LONGLONG now = QpcNow();
@@ -136,6 +155,45 @@ void DxgiReadout::CountFrame(size_t index, const FramePresents& presents, LONGLO
     m_together.worstSpreadMs = std::max(m_together.worstSpreadMs, spread);
 }
 
+double DxgiReadout::Period(size_t index) const
+{
+    // Swapchains match monitors one to one only with three of each; otherwise use the centre one.
+    return m_count == m_periods.size() ? m_periods[index] : m_centrePeriod;
+}
+
+void DxgiReadout::InferFlip(size_t index, const FramePresents& presents, UINT presentCount, LONGLONG time, const GpuFrameTime* gpuTime)
+{
+    // Frames dated before their own Present() are counted as early instead.
+    SwapChain& swapChain = m_swapChains[index];
+    const LONGLONG presented = presents.presents[index].start;
+    if (time < presented)
+        return;
+    const bool previousKnown = swapChain.shownCount && presentCount - swapChain.shownCount == 1;
+    const LONGLONG previous = swapChain.shownTime;
+    swapChain.shownCount = presentCount;
+    swapChain.shownTime = time;
+
+    // A finishing time outside the frame's submit and display means the clocks disagree, so the frame is left out.
+    const double period = Period(index);
+    if (period <= 0.0 || !gpuTime || gpuTime->done < gpuTime->submitted || gpuTime->done > time)
+        return;
+
+    // Independent flip shows the frame at the first vsync after it is ready; vsyncs are whole refreshes before the display time.
+    const LONGLONG ready = std::max(gpuTime->done, presented);
+    LONGLONG extra = LONGLONG(floor(double(time - ready) / period));
+    if (presents.syncInterval > 1)
+    {
+        // Higher intervals also hold the frame until that many refreshes after the previous one.
+        if (!previousKnown)
+            return;
+        extra = std::min(extra, llround(double(time - previous) / period) - LONGLONG(presents.syncInterval));
+    }
+    extra = std::max<LONGLONG>(extra, 0);
+    ++swapChain.inferred;
+    swapChain.independent += extra == 0;
+    swapChain.extraSum += UINT(extra);
+}
+
 void DxgiReadout::FinishPeriod(LONGLONG now)
 {
     // After a pause the counts mix old and new frames, so they are dropped.
@@ -162,6 +220,20 @@ void DxgiReadout::FinishPeriod(LONGLONG now)
         else if (swapChain.modeFailures)
             info.mode = DxgiMode::Failed;
         info.modeResult = swapChain.modeResult;
+        info.inferredSamples = swapChain.inferred;
+        if (swapChain.inferred)
+            info.extraRefreshes = double(swapChain.extraSum) / swapChain.inferred;
+        // DWM never tears, so frames that skip vsync are flipped independently.
+        if (info.skipsVsync)
+            info.inferred = InferredFlip::Tearing;
+        else if (!swapChain.inferred)
+            info.inferred = InferredFlip::NoData;
+        else if (swapChain.independent >= swapChain.inferred * kInferredShare)
+            info.inferred = InferredFlip::IndependentFlip;
+        else if (swapChain.inferred - swapChain.independent >= swapChain.inferred * kInferredShare)
+            info.inferred = InferredFlip::Composed;
+        else
+            info.inferred = InferredFlip::Mixed;
         info.presented = swapChain.presented;
         info.samples = swapChain.samples;
         info.frameNumber = swapChain.frameNumber;
