@@ -95,12 +95,14 @@ public:
 
     const FramePresents& LastPresents() const { return m_lastPresents; }
 
-    // Looks up the centre swapchain's count; null if it is too old or from an earlier swapchain.
-    const FramePresents* FindPresents(UINT presentCount) const;
+    // Looks up one swapchain's count; null if it is too old or from an earlier swapchain.
+    const FramePresents* FindPresents(UINT swapChain, UINT presentCount) const;
 
     ID3D12Device* Device() const { return m_device.Get(); }
     ID3D12CommandQueue* Queue() const { return m_queue.Get(); }
-    IDXGISwapChain3* CentreSwapChain() const { return m_swapChains[m_config.areas.size() / 2].swapChain.Get(); }
+    UINT SwapChainCount() const { return UINT(m_config.areas.size()); }
+    IDXGISwapChain3* SwapChainAt(UINT index) const { return m_swapChains[index].swapChain.Get(); }
+    IDXGISwapChain3* CentreSwapChain() const { return SwapChainAt(SwapChainCount() / 2); }
     const LUID& AdapterLuid() const { return m_adapterLuid; }
     const std::string& AdapterName() const { return m_adapterName; }
     bool TearingSupported() const { return m_tearingSupported; }
@@ -152,7 +154,7 @@ private:
     ComPtr<IDCompositionDesktopDevice> m_composition;
     ComPtr<IDCompositionTarget> m_compositionTarget;
     ComPtr<IDCompositionVisual2> m_compositionRoot;
-    FramePresents m_presents[kPresentRecords];
+    FramePresents m_presents[kMaxSwapChains][kPresentRecords];
     FramePresents m_lastPresents;
     ComPtr<ID3D12DescriptorHeap> m_rtvHeap;
     ComPtr<ID3D12DescriptorHeap> m_dsvHeap;

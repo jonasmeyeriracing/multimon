@@ -119,7 +119,7 @@ It is not vsync: it times frames with the CPU clock and is not locked to any mon
 
 ## Displays section
 
-"Track with ETW" starts a private ETW session named `multimon-present-tracker`. Turn it off to rule out its own influence. It needs no elevation, but your user must be in the "Performance Log Users" group. Run one copy of the program at a time, because a second copy takes over the session.
+"Track with ETW" starts a private ETW session named `multimon-present-tracker`. Turn it off to rule out its own influence. It needs no elevation, but your user must be in the "Performance Log Users" group. The DXGI table below it needs neither. Run one copy of the program at a time, because a second copy takes over the session.
 
 Each value is measured per monitor over one second and shown up to two seconds late.
 
@@ -149,7 +149,46 @@ All of these come from flip and vertical sync events of the display kernel (DxgK
 
 With three swapchains, each monitor is followed through its own one. A swapchain is recognised by an event that Windows logs inside its `Present()` call. If that cannot be established, the monitor shows "No data" rather than a guess.
 
-The "DXGI, whole window" line is DXGI's own figure for comparison. With three swapchains, this line and the present statistics in Info are for the centre one, and say so. DXGI does not say which monitor it timed, and it has no figure when frames do not wait for vertical sync.
+With three swapchains, the present statistics in Info are for the centre one, and say so.
+
+### DXGI table
+
+The second table, "DXGI (no special rights)", shows what a program can learn without ETW, for example on a player's PC where the user is not in "Performance Log Users". It reads each swapchain's `GetFrameStatistics()` once per frame, right after presenting, which took 1-6 microseconds per frame in Release builds on the test PC. It works with "Track with ETW" off. With one swapchain it has one row, "Whole window"; with three, one row per swapchain in the same order as the monitors.
+
+| Column | Meaning |
+| --- | --- |
+| Mode | The presentation mode from `IDXGISwapChainMedia`. D3D12 swapchains do not offer that interface (`E_NOINTERFACE`, checked with window and composition swapchains on Windows build 26300; D3D11 swapchains do), so it always shows "n/a" here. |
+| Latency | From the frame's first `Present()` to the vertical sync at which DXGI says the frame was shown. A frame only counts if DXGI still reports it at that same vertical sync. |
+| vs centre | The same as in the ETW table, for frames that DXGI timed on both swapchains. |
+| Frame | The frame number that each swapchain showed last. |
+| Sampled | The share of presented frames that DXGI timed. |
+
+"DXGI, all three within half a refresh" works like the ETW line, for frames that DXGI timed on all three swapchains, and says how many frames that was.
+
+When frames do not wait for vertical sync, DXGI's sync time stops moving, so frames appear to be shown before they were presented. If more than 10% of a second's frames look like that, the row shows "no vsync" instead of numbers. Fewer than that are left out; this happened to 0-4% of frames with three swapchains at 100 FPS.
+
+What DXGI cannot show, compared with ETW:
+
+- Flip modes, so it cannot tell independent flip from DWM composition, nor see tearing.
+- With one swapchain, only one monitor. On the test PC it was always the left monitor, the one with independent flip, so the two composed monitors, which showed each frame 7-26 ms later in these runs, do not show at all.
+- Covered monitors. DXGI keeps reporting a covered swapchain's frames. In one run where other windows covered the centre and right monitors, the centre row dropped to 16% sampled at 15.6 ms and the right row looked normal.
+- Anything when frames do not wait for vertical sync.
+
+Measured on the PC described above, runs of 8 s each, both tables computed per frame over the same frames. Focus was checked in every run.
+
+| Case | Runs | ETW | DXGI |
+| --- | --- | --- | --- |
+| Three swapchains, interval 1, no focus | 4 | Latency 3.2-6.6 ms, within half a refresh 0-100% | The same display time as ETW for 98-100% of frames, so the same latency and vs centre within 0.03 ms, and the same share within half a refresh within 0.2% |
+| Three swapchains, interval 2, no focus | 4 | Latency 7.3-13.5 ms, within half a refresh 0-100% | The same display time as ETW for 98-100% of frames, and the same share within half a refresh |
+| Three swapchains, 100 FPS limit, no focus | 5 | Latency 4.0-4.6 ms, within half a refresh 0-87% | Latency within 0.5 ms, but 6-38% of display times were 0.1-3.5 ms earlier than ETW's, so within half a refresh was 35-82% where ETW had 0-87% |
+| Three swapchains, interval 1, focus | 5 | Tearing flips, latency 0.5-0.7 ms, within half a refresh 100% | "no vsync" on all three in 2 runs; in the other 3, the right swapchain showed 1.0-1.1 ms |
+| Three swapchains, interval 0, tearing, focus | 5 | Latency 0.5-0.6 ms, within half a refresh 100% | "no vsync" |
+| One swapchain, interval 1, no focus | 5 | Left 6.5 ms by independent flip, centre and right 13.8-21.4 ms composed | 6.5 ms, the same display time as ETW's left monitor for 99.6-100% of frames |
+| One swapchain, 100 FPS limit, no focus | 3 | Left 4.1 ms, centre and right 16-20 ms | 4.1 ms, the same display time as ETW's left monitor for 99.7-100% of frames |
+| One swapchain, interval 1, focus | 5 | Left 0.5-0.7 ms with tearing flips, centre and right 18-27 ms | "no vsync" in 4 runs, 0.97 ms in 1 |
+| One swapchain, interval 0, tearing, focus | 3 | Left 0.5 ms, centre and right 12-15 ms | "no vsync" |
+
+With focus at interval 1, whether DXGI's sync time kept moving changed from run to run, with "Track with ETW" on or off. With one swapchain and ETW off, 4 of 6 runs showed 0.9-1.2 ms and 2 showed "no vsync"; with ETW on, 1 of 8. Where DXGI did show a time with focus, it did not match the tearing flips that ETW saw. The FPS did not change measurably with the DXGI table: at interval 0 with tearing, one swapchain ran at 1360-1500 FPS and three at 1185-1220 FPS, with or without it.
 
 ### Lost or missing events
 
@@ -163,4 +202,4 @@ If events are lost, or Windows delivers no display events at all, a likely cause
 
 - The Info section warns if the monitors are on different GPUs or run at different refresh rates. Either one makes the sync worse or makes it drift.
 - If the FPS is far above the refresh rate at sync interval 1, the driver or Windows is not honouring vsync for this window. Check the G-SYNC/VRR and vertical sync driver settings, or turn on the FPS limiter.
-- "Composition Swapchain API" in Info only reports whether Windows and the driver offer the newer API, which can flip at a set time. The program does not use it.
+- "Composition Swapchain API" in Info only reports whether Windows and the driver offer the newer API, which can flip at a set time. It does not test presenting, which returned `E_NOTIMPL` with D3D12 on the test PC (see "One or three swapchains"). The program does not use it.

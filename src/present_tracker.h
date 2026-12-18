@@ -1,4 +1,4 @@
-// Per-monitor latency and flip mode from our own ETW session, plus DXGI's own latency figure.
+// Per-monitor latency and flip mode from our own ETW session.
 #pragma once
 
 #include "gpu.h"
@@ -172,28 +172,4 @@ private:
     DWORD m_presentThread = 0;
     std::array<Flip, kFlips> m_flips = {};
     size_t m_nextFlip = 0;
-};
-
-// Average, minimum and maximum over about one second of DXGI frame statistics.
-class WindowLatency
-{
-public:
-    void Sample(const Gpu& gpu);
-
-    bool Valid() const { return m_valid; }
-    bool SkipsVsync() const { return m_skipsVsync; }
-    double AverageMs() const { return m_averageMs; }
-    double MinMs() const { return m_minMs; }
-    double MaxMs() const { return m_maxMs; }
-    uint64_t LastFrame() const { return m_lastFrame; }
-
-private:
-    LONGLONG m_periodStart = 0;
-    UINT m_lastCount = 0;
-    uint64_t m_lastFrame = 0;
-    UINT m_samples = 0;
-    double m_sum = 0.0, m_low = 0.0, m_high = 0.0;
-    bool m_sawNegative = false;
-    bool m_valid = false, m_skipsVsync = false;
-    double m_averageMs = 0.0, m_minMs = 0.0, m_maxMs = 0.0;
 };

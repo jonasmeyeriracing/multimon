@@ -1,4 +1,4 @@
-// ETW session, linking our presents to monitor flips, and DXGI latency sampling.
+// ETW session, and linking our presents to monitor flips.
 #include "present_tracker.h"
 
 #include <algorithm>
@@ -726,43 +726,4 @@ void PresentTracker::FinishPeriod()
         display.ResetCounts();
     }
     m_lastPeriodTick = GetTickCount64();
-}
-
-void WindowLatency::Sample(const Gpu& gpu)
-{
-    const LONGLONG now = QpcNow();
-
-    // The sync time belongs to the frame only if its refresh is also the latest one.
-    DXGI_FRAME_STATISTICS stats = {};
-    if (SUCCEEDED(gpu.CentreSwapChain()->GetFrameStatistics(&stats)) && stats.PresentCount != m_lastCount && stats.PresentRefreshCount == stats.SyncRefreshCount)
-    {
-        if (const FramePresents* frame = gpu.FindPresents(stats.PresentCount))
-        {
-            const double ms = ToMs(stats.SyncQPCTime.QuadPart - frame->presents[0].start);
-            // Negative means the frame was dated to a sync that began before Present was called.
-            m_sawNegative |= ms < 0.0;
-            m_low = m_samples ? std::min(m_low, ms) : ms;
-            m_high = m_samples ? std::max(m_high, ms) : ms;
-            m_sum += ms;
-            ++m_samples;
-            m_lastFrame = frame->frameNumber;
-        }
-        m_lastCount = stats.PresentCount;
-    }
-
-    if (now - m_periodStart >= QpcFrequency())
-    {
-        m_skipsVsync = m_sawNegative;
-        m_valid = m_samples > 0 && !m_sawNegative;
-        if (m_valid)
-        {
-            m_averageMs = m_sum / m_samples;
-            m_minMs = m_low;
-            m_maxMs = m_high;
-        }
-        m_periodStart = now;
-        m_samples = 0;
-        m_sum = 0.0;
-        m_sawNegative = false;
-    }
 }

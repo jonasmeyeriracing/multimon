@@ -200,8 +200,9 @@ void Gpu::ReleaseSwapChains()
         target.latencyWaitable = nullptr;
         target.swapChain.Reset();
     }
-    for (FramePresents& presents : m_presents)
-        presents = {};
+    for (auto& records : m_presents)
+        for (FramePresents& presents : records)
+            presents = {};
     m_occluded = false;
 }
 
@@ -329,7 +330,8 @@ void Gpu::Present(UINT syncInterval, bool allowTearing, uint64_t frameNumber)
             frame.presents[i].presentCount = presentCount;
     }
     m_lastPresents = frame;
-    m_presents[frame.presents[count / 2].presentCount % kPresentRecords] = frame;
+    for (UINT i = 0; i < count; ++i)
+        m_presents[i][frame.presents[i].presentCount % kPresentRecords] = frame;
 
     Check(m_queue->Signal(m_fence.Get(), ++m_fenceValue), "Signal fence");
     m_slotFence[m_slot] = m_fenceValue;
@@ -347,10 +349,12 @@ bool Gpu::IsVisibleAgain()
     return !m_occluded;
 }
 
-const FramePresents* Gpu::FindPresents(UINT presentCount) const
+const FramePresents* Gpu::FindPresents(UINT swapChain, UINT presentCount) const
 {
-    const FramePresents& frame = m_presents[presentCount % kPresentRecords];
-    return presentCount && frame.presents[frame.count / 2].presentCount == presentCount ? &frame : nullptr;
+    if (swapChain >= kMaxSwapChains || !presentCount)
+        return nullptr;
+    const FramePresents& frame = m_presents[swapChain][presentCount % kPresentRecords];
+    return swapChain < frame.count && frame.presents[swapChain].presentCount == presentCount ? &frame : nullptr;
 }
 
 void Gpu::WaitForFence(UINT64 value)

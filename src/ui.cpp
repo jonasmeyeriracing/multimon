@@ -41,6 +41,20 @@ namespace
         }
     }
 
+    // DXGI's own names; D3D12 swapchains never reported one on the test PC, so they are not matched to ETW's.
+    const char* DxgiModeName(DxgiMode mode)
+    {
+        switch (mode)
+        {
+        case DxgiMode::Composed: return "COMPOSED";
+        case DxgiMode::Overlay: return "OVERLAY";
+        case DxgiMode::None: return "NONE";
+        case DxgiMode::CompositionFailure: return "COMPOSITION_FAILURE";
+        case DxgiMode::Changing: return "Changing";
+        default: return "No data";
+        }
+    }
+
     void TrackerProblem(const TrackerStatus& status)
     {
         if (status.error == ERROR_ACCESS_DENIED)
@@ -72,7 +86,7 @@ namespace
         if (FAILED(support.factoryResult))
             ImGui::TextWrapped("Composition Swapchain API: no factory (0x%08X)", unsigned(support.factoryResult));
         else
-            ImGui::TextWrapped("Composition Swapchain API: factory created, supported: %s, with independent flip: %s", YesNo(support.supported), YesNo(support.independentFlip));
+            ImGui::TextWrapped("Composition Swapchain API: reported as supported: %s, with independent flip: %s. This does not test presenting, which returned E_NOTIMPL with D3D12 on the test PC (Windows build 26300); see the README.", YesNo(support.supported), YesNo(support.independentFlip));
     }
 
     void PresentStatistics(IDXGISwapChain3* swapChain)
@@ -170,7 +184,7 @@ void Ui::SetLayout(const MonitorLayout& layout)
     m_placeWindow = true;
 }
 
-void Ui::Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings, const FeatureStatus& features, const PresentTracker& tracker)
+void Ui::Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings, const FeatureStatus& features, const PresentTracker& tracker, const DxgiReadout& dxgi)
 {
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -193,7 +207,7 @@ void Ui::Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, 
             ImGui::PushItemWidth(ImGui::GetFontSize() * 15.0f);
             if (layout.splitSingleMonitor)
                 Warning("Fewer than 3 side-by-side monitors found. Showing 3 views on the primary monitor instead.");
-            DisplaysSection(settings, layout, gpu, tracker);
+            DisplaysSection(settings, layout, gpu, tracker, dxgi);
             PresentSection(settings, gpu, timings, features);
             ViewsSection(settings);
             SceneSection(settings);
@@ -277,7 +291,7 @@ void Ui::Render(const FrameTargets& frame)
             command.ClipRect = clipRects[next++];
 }
 
-void Ui::DisplaysSection(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const PresentTracker& tracker)
+void Ui::DisplaysSection(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const PresentTracker& tracker, const DxgiReadout& dxgi)
 {
     if (!ImGui::CollapsingHeader("Displays", ImGuiTreeNodeFlags_DefaultOpen))
         return;
@@ -333,12 +347,84 @@ void Ui::DisplaysSection(Settings& settings, const MonitorLayout& layout, const 
     else
         ImGui::TextWrapped("All three within half a refresh: no data");
 
-    m_windowLatency.Sample(gpu);
-    const char* source = settings.presentMode == PresentMode::OneSwapChain ? "whole window" : "centre swapchain";
-    if (m_windowLatency.Valid())
-        ImGui::TextWrapped("DXGI, %s: %.2f ms (%.2f - %.2f), frame %06llu", source, m_windowLatency.AverageMs(), m_windowLatency.MinMs(), m_windowLatency.MaxMs(), m_windowLatency.LastFrame());
+    DxgiTable(gpu, dxgi);
+}
+
+void Ui::DxgiTable(const Gpu& gpu, const DxgiReadout& dxgi)
+{
+    ImGui::Spacing();
+    ImGui::TextUnformatted("DXGI (no special rights)");
+    ImGui::SameLine();
+    ImGui::TextDisabled("(about these values)");
+    ImGui::SetItemTooltip("%s",
+        "From each swapchain's own frame statistics, read once per frame. Works without ETW.\n"
+        "Averages over one second, like the ETW table.\n"
+        "Mode: the presentation mode from IDXGISwapChainMedia, which D3D12 swapchains do not offer.\n"
+        "Latency: from the frame's first Present() call to the vertical sync at which DXGI says it was shown.\n"
+        "A frame is only timed if DXGI still reports it at that same vertical sync.\n"
+        "Without vertical sync, DXGI's times are stale, so there are none.\n"
+        "vs centre: how much later (+) or earlier (-) the same frame was shown by this swapchain than the centre one.\n"
+        "Frame: the frame number that each swapchain showed last, at one moment.\n"
+        "Sampled: the share of presented frames that were timed.\n"
+        "With one swapchain, DXGI does not say which monitor it timed; on the test PC it was the one with independent flip.\n"
+        "It cannot see flip modes, DWM composition or covered monitors.");
+
+    const DxgiStatus status = dxgi.Status();
+    const UINT count = gpu.SwapChainCount();
+    bool skipsVsync = false;
+    HRESULT modeResult = S_OK;
+    if (ImGui::BeginTable("dxgi", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit))
+    {
+        ImGui::TableSetupColumn("Swapchain");
+        ImGui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Latency (ms)");
+        ImGui::TableSetupColumn("vs centre");
+        ImGui::TableSetupColumn("Frame");
+        ImGui::TableSetupColumn("Sampled");
+        ImGui::TableHeadersRow();
+        const char* names[] = { "Left", "Centre", "Right" };
+        for (UINT i = 0; i < count; ++i)
+        {
+            const DxgiSwapChainInfo info = i < status.swapChains.size() ? status.swapChains[i] : DxgiSwapChainInfo{};
+            skipsVsync |= info.skipsVsync;
+            if (info.mode == DxgiMode::Failed)
+                modeResult = info.modeResult;
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(count == _countof(names) ? names[i] : "Whole window");
+            ImGui::TableNextColumn();
+            ImGui::TextWrapped("%s", info.mode == DxgiMode::Failed ? "n/a" : DxgiModeName(info.mode));
+            ImGui::TableNextColumn();
+            if (info.skipsVsync)
+                ImGui::TextUnformatted("no vsync");
+            else if (info.samples)
+                ImGui::Text("%.2f\n%.2f - %.2f", info.averageMs, info.minMs, info.maxMs);
+            ImGui::TableNextColumn();
+            if (info.sharedFrames)
+                ImGui::Text("%+.2f", info.offsetMs);
+            ImGui::TableNextColumn();
+            if (info.frameNumber)
+                ImGui::Text("%06llu", info.frameNumber);
+            ImGui::TableNextColumn();
+            if (info.presented && !info.skipsVsync)
+                ImGui::Text("%.0f%%", 100.0 * info.samples / info.presented);
+        }
+        ImGui::EndTable();
+    }
+    if (modeResult == E_NOINTERFACE)
+        ImGui::TextWrapped("Mode n/a: D3D12 swapchains do not offer IDXGISwapChainMedia, so DXGI gives no presentation mode.");
+    else if (FAILED(modeResult))
+        ImGui::TextWrapped("Mode n/a: GetFrameStatisticsMedia failed (0x%08X).", unsigned(modeResult));
+    if (skipsVsync)
+        ImGui::TextWrapped("no vsync: no data, frames do not wait for vertical sync.");
+
+    const DxgiTogetherInfo& together = status.together;
+    if (count != kMaxSwapChains)
+        ImGui::TextWrapped("DXGI, all three within half a refresh: needs three swapchains");
+    else if (together.frames)
+        ImGui::TextWrapped("DXGI, all three within half a refresh: %.1f%% of %u frames timed on all three (of %u presented), worst spread %.2f ms",
+            100.0 * together.together / together.frames, together.frames, together.presented, together.worstSpreadMs);
     else
-        ImGui::TextWrapped("DXGI, %s: no data%s", source, m_windowLatency.SkipsVsync() ? ", frames do not wait for vertical sync" : "");
+        ImGui::TextWrapped("DXGI, all three within half a refresh: no data");
 }
 
 void Ui::PresentSection(Settings& settings, const Gpu& gpu, const FrameTimings& timings, const FeatureStatus& features)

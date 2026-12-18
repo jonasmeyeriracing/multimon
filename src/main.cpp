@@ -1,4 +1,5 @@
 // Fills three monitors with one window and one or three swapchains, like iRacing's triple-screen mode.
+#include "dxgi_readout.h"
 #include "frame_limiter.h"
 #include "gpu.h"
 #include "monitors.h"
@@ -255,6 +256,8 @@ namespace
         TaskbarMark taskbarMark;
         VsyncClock vsyncClock;
         vsyncClock.SetLayout(layout);
+        DxgiReadout dxgiReadout;
+        dxgiReadout.SetLayout(layout);
 
         while (g_running)
         {
@@ -288,6 +291,7 @@ namespace
                     ui.SetLayout(layout);
                     tracker.SetLayout(layout);
                     vsyncClock.SetLayout(layout);
+                    dxgiReadout.SetLayout(layout);
                 }
             }
             if (presentMode != g_settings.presentMode)
@@ -312,7 +316,7 @@ namespace
             if (!g_settings.pauseAnimation)
                 animationTime += std::min(delta, 0.1) * g_settings.animationSpeed;
 
-            ui.Build(g_settings, layout, gpu, timings, features, tracker);
+            ui.Build(g_settings, layout, gpu, timings, features, tracker, dxgiReadout);
             const RECT lineBar = SyncLineBar(layout, lineTravel);
             if (g_settings.showSyncLine)
                 ui.AddFrameNumber(frameNumber, lineBar, g_settings.lineColour, layout);
@@ -347,6 +351,7 @@ namespace
             }
             gpu.Present(UINT(g_settings.syncInterval), g_settings.allowTearing, frameNumber);
             tracker.AddPresents(gpu.LastPresents());
+            dxgiReadout.Sample(gpu);
             tracker.UpdateHidden(hwnd);
 
             fpsTime += delta;

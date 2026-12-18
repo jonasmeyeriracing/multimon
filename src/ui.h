@@ -1,6 +1,7 @@
 // ImGui setup and the debug settings window.
 #pragma once
 
+#include "dxgi_readout.h"
 #include "gpu.h"
 #include "monitors.h"
 #include "present_tracker.h"
@@ -33,7 +34,7 @@ public:
     // Moves the window to the centre view and matches that monitor's DPI.
     void SetLayout(const MonitorLayout& layout);
 
-    void Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings, const FeatureStatus& features, const PresentTracker& tracker);
+    void Build(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const FrameTimings& timings, const FeatureStatus& features, const PresentTracker& tracker, const DxgiReadout& dxgi);
 
     // Writes the number several times per view inside the bar; call between Build and Render.
     void AddFrameNumber(uint64_t number, const RECT& bar, const float barColour[3], const MonitorLayout& layout);
@@ -42,7 +43,8 @@ public:
     void Render(const FrameTargets& frame);
 
 private:
-    void DisplaysSection(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const PresentTracker& tracker);
+    void DisplaysSection(Settings& settings, const MonitorLayout& layout, const Gpu& gpu, const PresentTracker& tracker, const DxgiReadout& dxgi);
+    void DxgiTable(const Gpu& gpu, const DxgiReadout& dxgi);
     void PresentSection(Settings& settings, const Gpu& gpu, const FrameTimings& timings, const FeatureStatus& features);
     void ViewsSection(Settings& settings);
     void SceneSection(Settings& settings);
@@ -52,7 +54,6 @@ private:
     bool m_initialised = false;
     bool m_placeWindow = true;
     float m_scale = 1.0f;
-    WindowLatency m_windowLatency;
     ComPtr<ID3D12DescriptorHeap> m_srvHeap;
     UINT m_srvSize = 0;
     std::vector<UINT> m_freeSrvs;
